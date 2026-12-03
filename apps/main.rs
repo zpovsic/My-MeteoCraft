@@ -1432,9 +1432,10 @@ fn dashboard(
     widgets::card_rows(
         ui,
         "overview",
-        420.0,
+        300.0,
         vec![
-            Box::new(move |ui| now_card(ui, data, mode, arso_today, sun)),
+            Box::new(move |ui| now_card(ui, data, mode, arso_today)),
+            Box::new(move |ui| astronomy_card(ui, sun)),
             Box::new(move |ui| wind_card(ui, &data.wind, is_arso)),
         ],
     );
@@ -1495,7 +1496,6 @@ fn now_card(
     data: &StationData,
     mode: DisplayMode,
     arso_history: Option<&history::History>,
-    sun: Option<sky::SunTimes>,
 ) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("🌡").size(17.0).color(theme::ACCENT));
@@ -1521,17 +1521,14 @@ fn now_card(
         temp.map_or(theme::TEXT, theme::temperature_color)
     };
 
-    let moon = moon::MoonPhase::at(time::now());
-    let wide = ui.available_width() >= 450.0;
-
     ui.horizontal(|ui| {
-        ui.label(RichText::new(temp_text).size(64.0).color(temp_color));
-        ui.add_space(8.0);
+        ui.label(RichText::new(temp_text).size(52.0).color(temp_color));
+        ui.add_space(6.0);
         ui.vertical(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(conditions(data))
-                    .size(17.0)
+                    .size(15.5)
                     .color(theme::TEXT),
             );
             ui.label(muted(format!(
@@ -1543,43 +1540,6 @@ fn now_card(
                 value_of(data.reading("rosišče"))
             )));
         });
-        if wide {
-            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                ui.add_space(8.0);
-                if let Some(sun) = sun {
-                    let sun_tip = format!(
-                        "Sunrise {} · Sunset {} · Daylight {}",
-                        sun.sunrise(),
-                        sun.sunset(),
-                        sun.daylight()
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.label(RichText::new(sun.sunset()).size(13.0).color(theme::TEXT))
-                            .on_hover_text(&sun_tip);
-                        widgets::sun_horizon(ui, false, 16.0).on_hover_text(&sun_tip);
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(sun.sunrise()).size(13.0).color(theme::TEXT))
-                            .on_hover_text(&sun_tip);
-                        widgets::sun_horizon(ui, true, 16.0).on_hover_text(&sun_tip);
-                    });
-                    ui.label(muted(format!("Daylight {}", sun.daylight())).size(12.5))
-                        .on_hover_text(&sun_tip);
-                }
-                let moon_tip = format!(
-                    "{} · {}% illuminated · day {:.1} of 29.5",
-                    moon.name(),
-                    moon.percent(),
-                    moon.age_days
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(muted(format!("{} · {}%", moon.name(), moon.percent())).size(12.5))
-                        .on_hover_text(&moon_tip);
-                    widgets::moon_disc(ui, moon.angle_deg as f32, 16.0).on_hover_text(&moon_tip);
-                });
-            });
-        }
     });
 
     let today_stat = data
@@ -1600,39 +1560,104 @@ fn now_card(
             widgets::temperature_range(ui, min, max, avg, temp);
         }
     }
+}
 
-    if !wide {
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if let Some(sun) = sun {
-                let sun_tip = format!(
-                    "Sunrise {} · Sunset {} · Daylight {}",
-                    sun.sunrise(),
-                    sun.sunset(),
-                    sun.daylight()
-                );
-                widgets::sun_horizon(ui, true, 16.0).on_hover_text(&sun_tip);
-                ui.label(RichText::new(sun.sunrise()).size(12.5).color(theme::TEXT))
-                    .on_hover_text(&sun_tip);
-                ui.add_space(6.0);
-                widgets::sun_horizon(ui, false, 16.0).on_hover_text(&sun_tip);
-                ui.label(RichText::new(sun.sunset()).size(12.5).color(theme::TEXT))
-                    .on_hover_text(&sun_tip);
-                ui.add_space(8.0);
-                ui.label(muted("·").size(12.5));
-                ui.add_space(4.0);
-            }
-            let moon_tip = format!(
-                "{} · {}% illuminated · day {:.1} of 29.5",
-                moon.name(),
-                moon.percent(),
-                moon.age_days
-            );
-            widgets::moon_disc(ui, moon.angle_deg as f32, 16.0).on_hover_text(&moon_tip);
-            ui.label(muted(format!("{} · {}%", moon.name(), moon.percent())).size(12.5))
-                .on_hover_text(moon_tip);
+fn astronomy_card(ui: &mut egui::Ui, sun: Option<sky::SunTimes>) {
+    let now = time::now();
+    let moon = moon::MoonPhase::at(now);
+    let (zodiac_symbol, zodiac_name) = moon::zodiac_sign(now);
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("✨").size(16.0).color(theme::ACCENT));
+        ui.label(
+            RichText::new("Sun & Moon")
+                .size(16.0)
+                .strong()
+                .color(theme::TEXT),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{zodiac_symbol} {zodiac_name}"))
+                    .size(12.5)
+                    .color(theme::MUTED),
+            )
+            .on_hover_text(format!("Sun in {zodiac_name}"));
         });
+    });
+    ui.add_space(6.0);
+
+    if let Some(sun) = sun {
+        let sun_tip = format!(
+            "Sunrise {} · Sunset {} · Daylight {}",
+            sun.sunrise(),
+            sun.sunset(),
+            sun.daylight()
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            widgets::sun_horizon(ui, true, 16.0).on_hover_text(&sun_tip);
+            ui.label(RichText::new(sun.sunrise()).size(13.5).color(theme::TEXT))
+                .on_hover_text(&sun_tip);
+            ui.add_space(10.0);
+            widgets::sun_horizon(ui, false, 16.0).on_hover_text(&sun_tip);
+            ui.label(RichText::new(sun.sunset()).size(13.5).color(theme::TEXT))
+                .on_hover_text(&sun_tip);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(muted(sun.daylight()).size(12.0))
+                    .on_hover_text(&sun_tip);
+            });
+        });
+        ui.add_space(8.0);
+    }
+
+    let moon_tip = format!(
+        "{} · {}% illuminated · day {:.1} of 29.5",
+        moon.name(),
+        moon.percent(),
+        moon.age_days
+    );
+    ui.horizontal(|ui| {
+        widgets::moon_disc(ui, moon.angle_deg as f32, 28.0).on_hover_text(&moon_tip);
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(moon.name()).size(14.0).color(theme::TEXT))
+                .on_hover_text(&moon_tip);
+            ui.label(
+                muted(format!(
+                    "{}% lit  ·  day {:.1} of 29.5",
+                    moon.percent(),
+                    moon.age_days
+                ))
+                .size(12.0),
+            )
+            .on_hover_text(&moon_tip);
+        });
+    });
+
+    let events = moon::upcoming_events(now);
+    if !events.is_empty() {
+        ui.add_space(8.0);
+        caption(ui, "Upcoming sky events");
+        ui.add_space(3.0);
+        for event in events.iter().take(3) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(event.icon).size(13.0))
+                    .on_hover_text(&event.detail);
+                ui.label(RichText::new(&event.title).size(12.5).color(theme::TEXT))
+                    .on_hover_text(&event.detail);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let color = if event.days_away <= 1 {
+                        theme::ACCENT
+                    } else {
+                        theme::MUTED
+                    };
+                    ui.label(RichText::new(&event.when).size(12.0).color(color))
+                        .on_hover_text(&event.detail);
+                });
+            });
+        }
     }
 }
 
@@ -1648,32 +1673,32 @@ fn wind_card(ui: &mut egui::Ui, wind: &station::Wind, is_arso: bool) {
     ui.add_space(6.0);
     let compass_point = wind.direction.split_whitespace().next().unwrap_or("—");
     ui.horizontal(|ui| {
-        widgets::compass(ui, wind.direction_deg, 168.0);
+        widgets::compass(ui, wind.direction_deg, 134.0);
         ui.add_space(8.0);
         ui.vertical(|ui| {
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             caption(ui, "Speed");
             match wind.speed_kmh {
                 Some(kmh) => {
                     ui.label(
                         RichText::new(format!("{kmh:.1} km/h"))
-                            .size(28.0)
+                            .size(24.0)
                             .color(theme::TEXT),
                     );
-                    ui.label(muted(format!("{:.1} m/s  ·  {}", kmh / 3.6, beaufort(kmh))));
+                    ui.label(muted(format!("{:.1} m/s  ·  {}", kmh / 3.6, beaufort(kmh))).size(12.5));
                 }
                 None => {
-                    ui.label(RichText::new(&wind.speed).size(20.0).color(theme::TEXT));
+                    ui.label(RichText::new(&wind.speed).size(18.0).color(theme::TEXT));
                 }
             }
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             caption(ui, "Direction");
-            ui.label(RichText::new(compass_point).size(28.0).color(theme::TEXT));
+            ui.label(RichText::new(compass_point).size(24.0).color(theme::TEXT));
             let mut detail = format!("from the {}", direction_name(compass_point));
             if let Some(deg) = wind.direction_deg {
                 detail = format!("{deg}°  ·  {detail}");
             }
-            ui.label(muted(detail));
+            ui.label(muted(detail).size(12.5));
         });
     });
 }

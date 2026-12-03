@@ -16,6 +16,12 @@ pub fn ljubljana_clock(time: i64) -> String {
     format!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60)
 }
 
+/// Days since 1970-01-01 in Ljubljana local time.
+pub fn ljubljana_day(time: i64) -> i64 {
+    let local = time + 3600 * if is_eu_summer_time(time) { 2 } else { 1 };
+    local.div_euclid(86_400)
+}
+
 /// Converts a Ljubljana wall-clock date and time into seconds since 1970 UTC.
 pub fn ljubljana_to_unix(
     year: i64,
