@@ -74,6 +74,41 @@ impl SunTimes {
     }
 }
 
+/// Extra surface readings published by ARSO Ljubljana Bežigrad that Koseze does not report.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Extras {
+    /// Horizontal visibility in km (`<vis_val>`).
+    pub visibility_km: Option<f32>,
+    /// Air temperature 5 cm above ground in °C (`<t_5_cm>`), sensitive to ground frost.
+    pub ground_temp_c: Option<f32>,
+    /// Soil temperature at 5 cm depth in °C (`<tg_5_cm>`).
+    pub soil_temp_c: Option<f32>,
+    /// Global solar radiation in W/m² (`<gSunRad>`).
+    pub solar_rad_wm2: Option<f32>,
+    /// Diffuse solar radiation in W/m² (`<diffSunRad>`).
+    pub diffuse_rad_wm2: Option<f32>,
+    /// Station-level air pressure in hPa (`<p>`), alongside sea-level pressure (`<msl>`).
+    pub station_pressure_hpa: Option<f32>,
+}
+
+impl Extras {
+    pub fn has_any(self) -> bool {
+        self.visibility_km.is_some()
+            || self.ground_temp_c.is_some()
+            || self.solar_rad_wm2.is_some()
+    }
+}
+
+/// One directional snapshot from ARSO Ljubljana Bežigrad's 360° sky camera.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebcamFeed {
+    /// Compass code in uppercase, e.g. `"W"`, `"NW"`, `"N"`.
+    pub direction: String,
+    pub url: String,
+    /// Local Ljubljana capture time (e.g. `"18:30"`), when readable from the filename.
+    pub captured: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Observation {
     pub sky: Option<Sky>,
@@ -81,6 +116,10 @@ pub struct Observation {
     pub station: Option<StationData>,
     /// Today's sunrise and sunset for Ljubljana from ARSO.
     pub sun: Option<SunTimes>,
+    /// Visibility, 5 cm ground/soil temperature, solar radiation, and station pressure.
+    pub extras: Extras,
+    /// Directional live webcam snapshots around Ljubljana Bežigrad.
+    pub webcams: Vec<WebcamFeed>,
 }
 
 pub fn fetch() -> Result<Observation, String> {
@@ -102,10 +141,78 @@ pub fn parse_observation(xml: &str) -> Result<Observation, String> {
     let sky = parse(xml).ok();
     let station = parse_station(xml);
     let sun = parse_sun(xml);
+    let extras = parse_extras(xml);
+    let webcams = parse_webcams(xml);
     if sky.is_none() && station.is_none() {
         return Err("ARSO reported no observation".into());
     }
-    Ok(Observation { sky, station, sun })
+    Ok(Observation {
+        sky,
+        station,
+        sun,
+        extras,
+        webcams,
+    })
+}
+
+fn parse_webcams(xml: &str) -> Vec<WebcamFeed> {
+    let Some(base) = element(xml, "webcam_url_base").filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let mut feeds = Vec::new();
+    let mut rest = xml;
+    const PREFIX: &str = "<webcam view-direction=\"";
+    while let Some(start) = rest.find(PREFIX) {
+        rest = &rest[start + PREFIX.len()..];
+        let Some(dir_end) = rest.find("\">") else {
+            break;
+        };
+        let direction = rest[..dir_end].trim().to_ascii_uppercase();
+        rest = &rest[dir_end + 2..];
+        let Some(end) = rest.find("</webcam>") else {
+            break;
+        };
+        let rel = rest[..end].trim();
+        rest = &rest[end + "</webcam>".len()..];
+        if direction.is_empty() || rel.is_empty() {
+            continue;
+        }
+        feeds.push(WebcamFeed {
+            direction,
+            captured: parse_webcam_clock(rel).unwrap_or_default(),
+            url: format!("{base}{rel}"),
+        });
+    }
+    feeds
+}
+
+/// Extracts `YYYYMMDD-HHMM` (UTC) from a filename like `siwc_20261203-1730_...` into local clock.
+fn parse_webcam_clock(path: &str) -> Option<String> {
+    let file = path.rsplit('/').next()?;
+    let stamp = file.split('_').nth(1)?;
+    let (date, hm) = stamp.split_once('-')?;
+    if date.len() != 8 || hm.len() != 4 {
+        return None;
+    }
+    let year: i64 = date[0..4].parse().ok()?;
+    let month: i64 = date[4..6].parse().ok()?;
+    let day: i64 = date[6..8].parse().ok()?;
+    let hours: i64 = hm[0..2].parse().ok()?;
+    let minutes: i64 = hm[2..4].parse().ok()?;
+    let utc = time::days_from_civil(year, month, day) * 86_400 + hours * 3600 + minutes * 60;
+    Some(time::ljubljana_clock(utc))
+}
+
+fn parse_extras(xml: &str) -> Extras {
+    let num = |tag| element(xml, tag).and_then(|v| v.parse::<f32>().ok());
+    Extras {
+        visibility_km: num("vis_val"),
+        ground_temp_c: num("t_5_cm"),
+        soil_temp_c: num("tg_5_cm"),
+        solar_rad_wm2: num("gSunRad"),
+        diffuse_rad_wm2: num("diffSunRad"),
+        station_pressure_hpa: num("p"),
+    }
 }
 
 fn parse_sun(xml: &str) -> Option<SunTimes> {
@@ -250,6 +357,10 @@ pub fn parse_station(xml: &str) -> Option<StationData> {
     let speed_kmh: Option<f32> = speed_ms
         .map(|ms| ms * 3.6)
         .or_else(|| element(xml, "ff_val_kmh").and_then(|v| v.parse().ok()));
+    let gust_kmh: Option<f32> = element(xml, "ffmax_val")
+        .and_then(|v| v.parse::<f32>().ok())
+        .map(|ms| ms * 3.6)
+        .or_else(|| element(xml, "ffmax_val_kmh").and_then(|v| v.parse().ok()));
     let direction_deg: Option<f32> = element(xml, "dd_val").and_then(|v| v.parse().ok());
     let direction_point = element(xml, "dd_icon")
         .filter(|s| !s.is_empty())
@@ -288,6 +399,7 @@ pub fn parse_station(xml: &str) -> Option<StationData> {
             _ => "—".to_owned(),
         },
         speed_kmh,
+        gust_kmh,
         direction: match direction_deg {
             Some(deg) => format!("{direction_point} oz. {deg:.0} °"),
             None => direction_point,
@@ -488,9 +600,22 @@ mod tests {
         assert_eq!(data.wind.direction, "E oz. 80 °");
         assert_eq!(data.wind.direction_deg, Some(80.0));
         assert!((data.wind.speed_kmh.unwrap() - 0.73 * 3.6).abs() < 0.05);
+        assert!((data.wind.gust_kmh.unwrap() - 1.26 * 3.6).abs() < 0.05);
         assert_eq!(data.precipitation("padavine v 10 min").unwrap().value, "0.0 mm");
         assert_eq!(data.precipitation("padavine zadnjih 12h").unwrap().value, "0.0 mm");
         assert_eq!(data.precipitation("višina snežne odeje").unwrap().value, "0 cm");
+        assert_eq!(obs.extras.visibility_km, Some(30.0));
+        assert_eq!(obs.extras.ground_temp_c, Some(-0.1));
+        assert_eq!(obs.extras.soil_temp_c, Some(9.2));
+        assert_eq!(obs.extras.solar_rad_wm2, Some(62.0));
+        assert_eq!(obs.extras.diffuse_rad_wm2, Some(28.0));
+        assert_eq!(obs.extras.station_pressure_hpa, Some(985.9));
+        assert!(obs.extras.has_any());
+        assert_eq!(obs.webcams.len(), 8);
+        let west = obs.webcams.iter().find(|w| w.direction == "W").unwrap();
+        assert_eq!(west.captured, "07:20");
+        assert!(west.url.starts_with("https://meteo.arso.gov.si/uploads/probase/www/observ/webcam/"));
+        assert!(west.url.ends_with("_w.jpg"));
     }
 
     #[test]

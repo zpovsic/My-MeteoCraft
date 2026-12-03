@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod air_quality;
 mod alerts;
 mod app_window;
 mod charts;
@@ -15,6 +16,7 @@ mod time;
 #[cfg(windows)]
 mod tray;
 mod weather_map;
+mod webcam;
 mod widgets;
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -39,8 +41,11 @@ const SKY_ICON_PIXELS: usize = 160;
 const ALERTS_KEY: &str = "alerts";
 const CHARTS_PLACEMENT_KEY: &str = "charts-window";
 const WEATHER_PLACEMENT_KEY: &str = "weather-window";
+const WEBCAM_PLACEMENT_KEY: &str = "webcam-window";
 /// The map is twice as wide as it is tall, with the controls below it.
 const WEATHER_WINDOW_SIZE: Vec2 = egui::vec2(1100.0, 760.0);
+/// Full 4:3 webcam photo (800×600) with compass controls below it.
+const WEBCAM_WINDOW_SIZE: Vec2 = egui::vec2(860.0, 720.0);
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -94,9 +99,15 @@ struct MeteoApp {
     sky: Option<(Sky, egui::TextureHandle)>,
     /// Today's sunrise and sunset for Ljubljana from ARSO.
     sun: Option<sky::SunTimes>,
+    /// Extra surface readings from ARSO Ljubljana Bežigrad (visibility, 5 cm ground temp, solar).
+    extras: sky::Extras,
     sky_pending: Option<Receiver<Result<sky::Observation, String>>>,
     /// When the last successful ARSO observation was requested.
     sky_fetched: Option<Instant>,
+    /// Hourly air quality from ARSO Ljubljana (PM2.5, PM10, NO₂, O₃, CO).
+    air_quality: Option<air_quality::Reading>,
+    air_quality_pending: Option<Receiver<Result<air_quality::Reading, String>>>,
+    air_quality_fetched: Option<Instant>,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
     /// Set when the user picks Quit, so closing the window really exits.
@@ -107,13 +118,18 @@ struct MeteoApp {
     charts: Option<ChartsWindow>,
     /// Where the charts window was last, to open it there again.
     charts_placement: Option<Placement>,
-    /// Last 24 hours from ARSO Ljubljana Bežigrad, fetched only while in ARSO fallback mode.
+    /// Last 24 hours from ARSO Ljubljana Bežigrad (3-hour pressure trend and fallback charts).
     arso_history: ArsoHistory,
     /// Clouds and rain around Slovenia, on a card and in a window of their own.
     weather: weather_map::WeatherMap,
     /// Set while the clouds and radar window is open.
     weather_window: Option<Opening>,
     weather_placement: Option<Placement>,
+    /// Live 360° rooftop sky camera from ARSO Ljubljana Bežigrad.
+    webcam: webcam::Webcam,
+    /// Set while the full-size live sky cam window is open.
+    webcam_window: Option<Opening>,
+    webcam_placement: Option<Placement>,
     alerts: alerts::Watch,
     /// Sent when a notification is clicked, from whichever thread Windows reports it on.
     alert_clicks: (Sender<()>, Receiver<()>),
@@ -529,8 +545,12 @@ impl MeteoApp {
             last_fetch: Instant::now(),
             sky: None,
             sun: None,
+            extras: sky::Extras::default(),
             sky_pending: None,
             sky_fetched: None,
+            air_quality: None,
+            air_quality_pending: None,
+            air_quality_fetched: None,
             quitting: false,
             #[cfg(windows)]
             start_in_tray: std::env::args().any(|arg| arg == tray::TRAY_ARG),
@@ -544,6 +564,11 @@ impl MeteoApp {
             weather: weather_map::WeatherMap::new(),
             weather_window: None,
             weather_placement: saved(WEATHER_PLACEMENT_KEY)
+                .as_deref()
+                .and_then(Placement::parse),
+            webcam: webcam::Webcam::new(),
+            webcam_window: None,
+            webcam_placement: saved(WEBCAM_PLACEMENT_KEY)
                 .as_deref()
                 .and_then(Placement::parse),
             alerts: alerts::Watch::new(saved(ALERTS_KEY).as_deref()),
@@ -621,6 +646,7 @@ impl MeteoApp {
     /// Manual refresh: also re-fetches ARSO right away instead of waiting for its 10-minute cadence.
     fn force_refresh(&mut self) {
         self.sky_fetched = None;
+        self.air_quality_fetched = None;
         self.arso_history.fetched = None;
         self.refresh();
     }
@@ -652,6 +678,44 @@ impl MeteoApp {
             self.sky_pending = Some(rx);
             self.sky_fetched = Some(Instant::now());
         }
+
+        let aq_due = self
+            .air_quality_fetched
+            .is_none_or(|at| at.elapsed() >= air_quality::PICKUP_PERIOD);
+        if self.air_quality_pending.is_none() && aq_due {
+            let (tx, rx) = mpsc::channel();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(air_quality::fetch());
+                ctx.request_repaint();
+            });
+            self.air_quality_pending = Some(rx);
+            self.air_quality_fetched = Some(Instant::now());
+        }
+    }
+
+    fn poll_air_quality(&mut self) {
+        let Some(rx) = &self.air_quality_pending else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("download thread stopped unexpectedly".into()),
+        };
+        self.air_quality_pending = None;
+        match result {
+            Ok(reading) => {
+                if let Some(alert) = self.alerts.check_air_quality(&reading) {
+                    self.notify(&alert.title, &alert.body);
+                }
+                self.air_quality = Some(reading);
+            }
+            Err(e) => {
+                eprintln!("ARSO air quality unavailable: {e}");
+                self.air_quality_fetched = None;
+            }
+        }
     }
 
     fn poll_sky(&mut self) {
@@ -681,6 +745,12 @@ impl MeteoApp {
                 }
                 if let Some(sun) = obs.sun {
                     self.sun = Some(sun);
+                }
+                if obs.extras.has_any() || obs.extras.station_pressure_hpa.is_some() {
+                    self.extras = obs.extras;
+                }
+                if !obs.webcams.is_empty() {
+                    self.webcam.set_feeds(obs.webcams);
                 }
                 self.update_tray();
             }
@@ -1009,7 +1079,7 @@ impl MeteoApp {
                 }
             });
         response.0.on_hover_text(
-            "Windows notifications for frost, wind, rain, approaching rain and falling pressure at Koseze",
+            "Windows notifications for frost, wind, rain, approaching rain, falling pressure and poor air quality",
         );
     }
 
@@ -1095,18 +1165,21 @@ impl eframe::App for MeteoApp {
         {
             self.open_weather(ctx);
         }
+        if ctx
+            .data_mut(|d| d.remove_temp::<bool>(webcam::Webcam::request_id()))
+            .is_some()
+        {
+            self.open_webcam(ctx);
+        }
         self.poll_fetch();
         self.poll_sky();
+        self.poll_air_quality();
         self.poll_map();
-        if matches!(
-            self.active_data(time::now()),
-            Some(ActiveData::ArsoFallback { .. })
-        ) {
-            self.arso_history.refresh_if_due(ctx);
-        }
+        self.arso_history.refresh_if_due(ctx);
         self.arso_history.poll();
         self.weather.refresh_if_due(ctx);
         self.weather.poll(ctx);
+        self.webcam.poll(ctx);
         if let Some(alert) = self.alerts.check_radar(self.weather.nearby_rain()) {
             self.notify(&alert.title, &alert.body);
         }
@@ -1234,12 +1307,15 @@ impl eframe::App for MeteoApp {
                                     koseze_backup: koseze_records,
                                     arso_history: &self.arso_history,
                                     sun: self.sun,
+                                    extras: self.extras,
+                                    air_quality: self.air_quality.as_ref(),
                                 };
                                 dashboard(
                                     ui,
                                     &view,
                                     &self.map,
                                     &mut self.weather,
+                                    &mut self.webcam,
                                     has_tray,
                                 );
                             });
@@ -1248,6 +1324,7 @@ impl eframe::App for MeteoApp {
 
         self.show_charts(ui.ctx());
         self.show_weather(ui.ctx());
+        self.show_webcam(ui.ctx());
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1257,6 +1334,9 @@ impl eframe::App for MeteoApp {
         }
         if let Some(placement) = self.weather_placement {
             storage.set_string(WEATHER_PLACEMENT_KEY, placement.to_text());
+        }
+        if let Some(placement) = self.webcam_placement {
+            storage.set_string(WEBCAM_PLACEMENT_KEY, placement.to_text());
         }
     }
 }
@@ -1357,6 +1437,36 @@ impl MeteoApp {
             self.weather_window = None;
         }
     }
+
+    fn webcam_viewport_id() -> egui::ViewportId {
+        egui::ViewportId::from_hash_of("live-webcam")
+    }
+
+    fn open_webcam(&mut self, ctx: &egui::Context) {
+        if self.webcam_window.is_some() {
+            ctx.send_viewport_cmd_to(Self::webcam_viewport_id(), ViewportCommand::Focus);
+            return;
+        }
+        self.webcam_window = Some(Opening::new(self.webcam_placement, WEBCAM_WINDOW_SIZE, ctx));
+    }
+
+    fn show_webcam(&mut self, ctx: &egui::Context) {
+        let Some(opening) = self.webcam_window else { return };
+        let webcam = &mut self.webcam;
+        let (close, placement) = opening.show(
+            ctx,
+            Self::webcam_viewport_id(),
+            "MeteoCraft – Live sky cam",
+            Vec2::new(560.0, 460.0),
+            |ui| webcam.window(ui),
+        );
+        if placement.is_some() {
+            self.webcam_placement = placement;
+        }
+        if close {
+            self.webcam_window = None;
+        }
+    }
 }
 
 impl MeteoApp {
@@ -1411,6 +1521,8 @@ struct DashboardView<'a> {
     koseze_backup: Option<&'a StationData>,
     arso_history: &'a ArsoHistory,
     sun: Option<sky::SunTimes>,
+    extras: sky::Extras,
+    air_quality: Option<&'a air_quality::Reading>,
 }
 
 fn dashboard(
@@ -1418,17 +1530,25 @@ fn dashboard(
     view: &DashboardView<'_>,
     map: &Map,
     weather: &mut weather_map::WeatherMap,
+    webcam: &mut webcam::Webcam,
     has_tray: bool,
 ) {
     let data = view.data;
     let mode = view.mode;
     let sun = view.sun;
+    let extras = view.extras;
+    let aq = view.air_quality;
     let is_arso = mode == DisplayMode::ArsoFallback;
     let arso_today = if is_arso {
         view.arso_history.history.as_ref()
     } else {
         None
     };
+    let pressure_trend = view
+        .arso_history
+        .history
+        .as_ref()
+        .and_then(history::History::pressure_trend_3h);
     widgets::card_rows(
         ui,
         "overview",
@@ -1441,12 +1561,38 @@ fn dashboard(
     );
 
     let metrics: Vec<CardFn> = vec![
-        Box::new(move |ui| pressure_tile(ui, data, is_arso, arso_today)),
+        Box::new(move |ui| {
+            pressure_tile(
+                ui,
+                data,
+                is_arso,
+                arso_today,
+                pressure_trend,
+                extras.station_pressure_hpa,
+            )
+        }),
         Box::new(move |ui| humidity_tile(ui, data, is_arso, arso_today)),
         Box::new(|ui| precipitation_tile(ui, data)),
         Box::new(|ui| snow_tile(ui, data)),
     ];
     widgets::card_rows(ui, "metrics", 210.0, metrics);
+
+    if aq.is_some() || extras.has_any() {
+        let extra_tiles: Vec<CardFn> = vec![
+            Box::new(move |ui| air_quality_tile(ui, aq)),
+            Box::new(move |ui| visibility_tile(ui, extras.visibility_km)),
+            Box::new(move |ui| ground_temp_tile(ui, extras.ground_temp_c, extras.soil_temp_c)),
+            Box::new(move |ui| solar_tile(ui, extras.solar_rad_wm2, extras.diffuse_rad_wm2)),
+        ];
+        widgets::card_rows(ui, "extras", 210.0, extra_tiles);
+    }
+
+    let maps: Vec<CardFn> = vec![
+        Box::new(move |ui| map_card(ui, map, has_tray)),
+        Box::new(|ui| weather.card(ui)),
+        Box::new(|ui| webcam.card(ui)),
+    ];
+    widgets::card_rows(ui, "maps", 300.0, maps);
 
     if !data.daily.is_empty() {
         widgets::card_rows(ui, "daily", 0.0, vec![Box::new(|ui| daily_stats(ui, data))]);
@@ -1468,12 +1614,6 @@ fn dashboard(
             })],
         );
     }
-
-    let maps: Vec<CardFn> = vec![
-        Box::new(move |ui| map_card(ui, map, has_tray)),
-        Box::new(|ui| weather.card(ui)),
-    ];
-    widgets::card_rows(ui, "maps", 300.0, maps);
 
     if is_arso {
         let arso_history = view.arso_history;
@@ -1686,6 +1826,18 @@ fn wind_card(ui: &mut egui::Ui, wind: &station::Wind, is_arso: bool) {
                             .color(theme::TEXT),
                     );
                     ui.label(muted(format!("{:.1} m/s  ·  {}", kmh / 3.6, beaufort(kmh))).size(12.5));
+                    if let Some(gust) = wind.gust_kmh {
+                        let color = if gust >= 40.0 {
+                            theme::WARM
+                        } else {
+                            theme::MUTED
+                        };
+                        ui.label(
+                            RichText::new(format!("gusts {gust:.1} km/h"))
+                                .size(12.5)
+                                .color(color),
+                        );
+                    }
                 }
                 None => {
                     ui.label(RichText::new(&wind.speed).size(18.0).color(theme::TEXT));
@@ -1708,6 +1860,8 @@ fn pressure_tile(
     data: &StationData,
     is_arso: bool,
     arso_history: Option<&history::History>,
+    trend: Option<history::PressureTrend>,
+    station_pressure: Option<f32>,
 ) {
     let detail = data
         .daily_stat("tlak")
@@ -1726,14 +1880,187 @@ fn pressure_tile(
                 String::new()
             }
         });
-    widgets::metric(
-        ui,
-        "⏲",
-        "Air pressure",
-        theme::ACCENT,
-        value_of(data.reading("zračni tlak")),
-        &detail,
+    let resp = ui
+        .vertical(|ui| {
+            widgets::metric(
+                ui,
+                "⏲",
+                "Air pressure",
+                theme::ACCENT,
+                value_of(data.reading("zračni tlak")),
+                &detail,
+            );
+            if let Some(trend) = trend {
+                let color = if trend.delta_hpa >= 0.5 {
+                    theme::GOOD
+                } else if trend.delta_hpa <= -0.5 {
+                    theme::WARM
+                } else {
+                    theme::MUTED
+                };
+                ui.add_space(2.0);
+                ui.label(RichText::new(trend.summary()).size(12.5).color(color));
+            }
+        })
+        .response;
+    if let Some(local_p) = station_pressure {
+        resp.on_hover_text(format!(
+            "Sea-level pressure. Station pressure at ARSO Bežigrad (299 m): {local_p:.1} hPa"
+        ));
+    }
+}
+
+fn air_quality_tile(ui: &mut egui::Ui, reading: Option<&air_quality::Reading>) {
+    let (label, accent, detail, fraction, tooltip) = match reading {
+        Some(r) => match r.index() {
+            Some(idx) => (
+                idx.label(),
+                idx.color(),
+                r.short_detail(),
+                Some(idx.fraction()),
+                r.tooltip(),
+            ),
+            None => (
+                "—",
+                theme::MUTED,
+                "unavailable".to_owned(),
+                None,
+                r.tooltip(),
+            ),
+        },
+        None => (
+            "—",
+            theme::MUTED,
+            "loading…".to_owned(),
+            None,
+            "Hourly air quality from ARSO Ljubljana".to_owned(),
+        ),
+    };
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("🍃").size(17.0).color(accent));
+            caption(ui, "Air quality");
+        });
+        ui.add_space(2.0);
+        ui.label(RichText::new(label).size(28.0).color(accent));
+        ui.label(muted(detail).size(12.5));
+        if let Some(frac) = fraction {
+            ui.add_space(4.0);
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_height(6.0)
+                    .fill(accent)
+                    .corner_radius(3),
+            );
+        }
+    })
+    .response
+    .on_hover_text(tooltip);
+}
+
+fn visibility_tile(ui: &mut egui::Ui, visibility_km: Option<f32>) {
+    let (value, detail, accent) = match visibility_km {
+        Some(km) => {
+            let formatted = if km < 10.0 {
+                format!("{km:.1} km")
+            } else {
+                format!("{km:.0} km")
+            };
+            let (desc, color) = if km < 1.0 {
+                ("fog", theme::BAD)
+            } else if km < 2.0 {
+                ("dense mist", theme::WARM)
+            } else if km < 5.0 {
+                ("mist / haze", theme::WARM)
+            } else if km < 10.0 {
+                ("moderate", theme::ACCENT)
+            } else if km < 20.0 {
+                ("good", theme::GOOD)
+            } else {
+                ("very clear", theme::GOOD)
+            };
+            (formatted, desc, color)
+        }
+        None => ("—".to_owned(), "unavailable", theme::MUTED),
+    };
+    ui.vertical(|ui| {
+        widgets::metric(ui, "👁", "Visibility", accent, &value, detail);
+    })
+    .response
+    .on_hover_text("Horizontal visibility reported by ARSO Ljubljana Bežigrad");
+}
+
+fn ground_temp_tile(
+    ui: &mut egui::Ui,
+    ground_temp_c: Option<f32>,
+    soil_temp_c: Option<f32>,
+) {
+    let (value, detail, accent) = match ground_temp_c {
+        Some(t) => {
+            let status = if t <= 0.0 {
+                "ground frost"
+            } else if t <= 2.0 {
+                "near freezing"
+            } else {
+                "above freezing"
+            };
+            let detail = match soil_temp_c {
+                Some(soil) => format!("{status}  ·  soil 5 cm: {soil:.1} °C"),
+                None => status.to_owned(),
+            };
+            (format!("{t:.1} °C"), detail, theme::temperature_color(t))
+        }
+        None => ("—".to_owned(), "unavailable".to_owned(), theme::MUTED),
+    };
+    ui.vertical(|ui| {
+        widgets::metric(ui, "🌱", "Ground (5 cm)", accent, &value, &detail);
+    })
+    .response
+    .on_hover_text(
+        "Air temperature 5 cm above ground and soil temperature at 5 cm depth (ARSO Ljubljana Bežigrad)",
     );
+}
+
+fn solar_tile(
+    ui: &mut egui::Ui,
+    solar_rad_wm2: Option<f32>,
+    diffuse_rad_wm2: Option<f32>,
+) {
+    let (value, detail, fraction) = match solar_rad_wm2 {
+        Some(w) => {
+            let desc = if w < 10.0 {
+                "dark / twilight"
+            } else if w < 100.0 {
+                "weak sun"
+            } else if w < 300.0 {
+                "moderate sun"
+            } else if w < 600.0 {
+                "strong sun"
+            } else {
+                "intense sun"
+            };
+            let detail = match diffuse_rad_wm2 {
+                Some(d) if w >= 10.0 => format!("{desc}  ·  diffuse {d:.0} W/m²"),
+                _ => desc.to_owned(),
+            };
+            (format!("{w:.0} W/m²"), detail, Some((w / 1000.0).clamp(0.0, 1.0)))
+        }
+        None => ("—".to_owned(), "unavailable".to_owned(), None),
+    };
+    ui.vertical(|ui| {
+        widgets::metric(ui, "☀", "Solar radiation", theme::WARM, &value, &detail);
+        if let Some(frac) = fraction {
+            ui.add_space(4.0);
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_height(6.0)
+                    .fill(theme::WARM)
+                    .corner_radius(3),
+            );
+        }
+    })
+    .response
+    .on_hover_text("Global solar irradiance on a horizontal surface (ARSO Ljubljana Bežigrad)");
 }
 
 fn humidity_tile(
@@ -2192,6 +2519,7 @@ mod tests {
             wind: station::Wind {
                 speed: String::new(),
                 speed_kmh: None,
+                gust_kmh: None,
                 direction: String::new(),
                 direction_deg: None,
             },

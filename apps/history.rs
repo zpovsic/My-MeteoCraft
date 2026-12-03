@@ -35,9 +35,71 @@ pub struct History {
     pub today: Vec<station::DailyStat>,
 }
 
+/// Barometric pressure change over the last 3 hours.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PressureTrend {
+    /// Change in hPa (`latest - three_hours_ago`).
+    pub delta_hpa: f32,
+}
+
+impl PressureTrend {
+    pub fn arrow(self) -> &'static str {
+        if self.delta_hpa >= 0.5 {
+            "↑"
+        } else if self.delta_hpa <= -0.5 {
+            "↓"
+        } else {
+            "→"
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        if self.delta_hpa >= 1.5 {
+            "rising fast"
+        } else if self.delta_hpa >= 0.5 {
+            "rising"
+        } else if self.delta_hpa <= -1.5 {
+            "falling fast"
+        } else if self.delta_hpa <= -0.5 {
+            "falling"
+        } else {
+            "steady"
+        }
+    }
+
+    /// Compact readout, e.g. `"↗ +1.4 hPa · rising (3 h)"`.
+    pub fn summary(self) -> String {
+        let sign = if self.delta_hpa >= 0.05 { "+" } else { "" };
+        format!(
+            "{} {sign}{:.1} hPa · {} (3 h)",
+            self.arrow(),
+            self.delta_hpa,
+            self.label()
+        )
+    }
+}
+
 impl History {
     pub fn today_stat(&self, needle: &str) -> Option<&station::DailyStat> {
         self.today.iter().find(|s| s.label.contains(needle))
+    }
+
+    /// Sea-level pressure change over the last ~3 hours (matching within ±25 min of 180 min ago).
+    pub fn pressure_trend_3h(&self) -> Option<PressureTrend> {
+        let latest = self.pressure.last()?;
+        let target = latest.minutes - 180.0;
+        let past = self
+            .pressure
+            .iter()
+            .filter(|p| (p.minutes - target).abs() <= 25.0)
+            .min_by(|a, b| {
+                (a.minutes - target)
+                    .abs()
+                    .total_cmp(&(b.minutes - target).abs())
+            })?;
+        Some(PressureTrend {
+            delta_hpa: latest.value - past.value,
+        })
     }
 }
 
@@ -344,5 +406,29 @@ mod tests {
     #[test]
     fn rejects_empty_arso_history() {
         assert!(parse_arso_history("<table><tr><th>header</th></tr></table>").is_err());
+    }
+
+    #[test]
+    fn computes_three_hour_pressure_trend() {
+        let html = format!(
+            "<table>{}{}{}</table>",
+            row("03.12.2026 18:00 CET", "2026-12-03 17:00", "-3.7", "88", "4.0", "1039.7"),
+            row("03.12.2026 15:00 CET", "2026-12-03 14:00", "-3.2", "84", "4.0", "1038.1"),
+            row("03.12.2026 12:00 CET", "2026-12-03 11:00", "-2.0", "80", "4.0", "1037.0"),
+        );
+        let history = parse_arso_history(&html).unwrap();
+        let trend = history.pressure_trend_3h().expect("3-hour trend available");
+        assert!((trend.delta_hpa - 1.6).abs() < 0.05);
+        assert_eq!(trend.arrow(), "↑");
+        assert_eq!(trend.label(), "rising fast");
+        assert_eq!(trend.summary(), "↑ +1.6 hPa · rising fast (3 h)");
+
+        let steady = PressureTrend { delta_hpa: -0.2 };
+        assert_eq!(steady.arrow(), "→");
+        assert_eq!(steady.label(), "steady");
+
+        let falling = PressureTrend { delta_hpa: -2.1 };
+        assert_eq!(falling.arrow(), "↓");
+        assert_eq!(falling.label(), "falling fast");
     }
 }

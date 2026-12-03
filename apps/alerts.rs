@@ -1,10 +1,12 @@
-//! Weather alerts: frost, wind, rain, rain approaching on the radar, and fast-falling
-//! pressure. Each alert fires when its condition begins and not again until the
-//! condition has clearly ended, so a reading hovering around a threshold stays quiet.
+//! Weather alerts: frost, wind, rain, rain approaching on the radar, fast-falling
+//! pressure, and poor air quality. Each alert fires when its condition begins and not
+//! again until the condition has clearly ended, so a reading hovering around a threshold
+//! stays quiet.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use crate::air_quality;
 use crate::station::StationData;
 use crate::{beaufort, direction_name, number, value_of};
 
@@ -28,15 +30,17 @@ pub enum Kind {
     Rain,
     Pressure,
     Nearby,
+    AirQuality,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 6] = [
         Kind::Frost,
         Kind::Wind,
         Kind::Rain,
         Kind::Pressure,
         Kind::Nearby,
+        Kind::AirQuality,
     ];
 
     pub fn name(self) -> &'static str {
@@ -46,6 +50,7 @@ impl Kind {
             Kind::Rain => "Rain",
             Kind::Pressure => "Falling pressure",
             Kind::Nearby => "Rain nearby",
+            Kind::AirQuality => "Poor air quality",
         }
     }
 
@@ -61,6 +66,9 @@ impl Kind {
             Kind::Nearby => format!(
                 "Rain or snow on the radar comes within {NEARBY_KM:.0} km and is getting closer"
             ),
+            Kind::AirQuality => {
+                "Ljubljana air quality reaches Poor or worse (European AQI)".to_owned()
+            }
         }
     }
 
@@ -72,7 +80,13 @@ impl Kind {
             Kind::Rain => "rain",
             Kind::Pressure => "pressure",
             Kind::Nearby => "nearby",
+            Kind::AirQuality => "air_quality",
         }
+    }
+
+    /// Newer alerts default to on when upgrading from older saved settings that lack their key.
+    fn default_on_when_missing(self) -> bool {
+        matches!(self, Kind::Nearby | Kind::AirQuality)
     }
 }
 
@@ -123,6 +137,9 @@ pub struct Watch {
     active: Option<[bool; Kind::ALL.len()]>,
     /// Whether rain on the radar was approaching last time; `None` before the first look.
     radar_active: Option<bool>,
+    /// Highest bad air-quality index alerted so far (`Some(None)` when currently clear,
+    /// `None` before the first air-quality observation).
+    air_quality_active: Option<Option<air_quality::Index>>,
     pressure: VecDeque<(Instant, f32)>,
 }
 
@@ -133,8 +150,9 @@ impl Watch {
             None => [true; Kind::ALL.len()],
             Some("") => [false; Kind::ALL.len()],
             Some(settings) => Kind::ALL.map(|kind| {
-                if kind == Kind::Nearby {
-                    !settings.split(',').any(|key| key.trim() == "!nearby")
+                if kind.default_on_when_missing() {
+                    let disabled_key = format!("!{}", kind.key());
+                    !settings.split(',').any(|key| key.trim() == disabled_key)
                 } else {
                     settings.split(',').any(|key| key.trim() == kind.key())
                 }
@@ -144,19 +162,22 @@ impl Watch {
             enabled,
             active: None,
             radar_active: None,
+            air_quality_active: None,
             pressure: VecDeque::new(),
         }
     }
 
     pub fn settings(&self) -> String {
-        let mut keys: Vec<&str> = Kind::ALL
+        let mut keys: Vec<String> = Kind::ALL
             .into_iter()
             .filter(|&kind| self.is_enabled(kind))
-            .map(Kind::key)
+            .map(|kind| kind.key().to_owned())
             .collect();
-        // Older saves have no nearby key; missing means on, so we record the off state.
-        if !self.is_enabled(Kind::Nearby) {
-            keys.push("!nearby");
+        // Older saves lack keys added later; missing means on, so record the off state.
+        for kind in Kind::ALL {
+            if kind.default_on_when_missing() && !self.is_enabled(kind) {
+                keys.push(format!("!{}", kind.key()));
+            }
         }
         keys.join(",")
     }
@@ -202,7 +223,7 @@ impl Watch {
                 Kind::Wind => rising(conditions.wind_kmh, WIND, WIND_CLEARED),
                 Kind::Rain => conditions.rain_last_hour.map_or(was, |mm| mm > 0.0),
                 Kind::Pressure => rising(fall, PRESSURE_FALL, PRESSURE_FALL_CLEARED),
-                Kind::Nearby => was,
+                Kind::Nearby | Kind::AirQuality => was,
             }
         });
         self.active = Some(active);
@@ -241,6 +262,53 @@ impl Watch {
                 nearby.km,
                 nearby.from,
                 if nearby.closer { ", and getting closer" } else { "" }
+            ),
+        })
+    }
+
+    /// Fires when Ljubljana air quality worsens to Poor (or escalates to Very/Extremely poor),
+    /// and stays quiet until it clears back to Fair or Good.
+    pub fn check_air_quality(&mut self, reading: &air_quality::Reading) -> Option<Alert> {
+        let idx = reading.index()?;
+        let is_bad = idx >= air_quality::Index::Poor;
+        let is_clear = idx <= air_quality::Index::Fair;
+
+        let Some(prev) = self.air_quality_active else {
+            self.air_quality_active = Some(is_bad.then_some(idx));
+            return None;
+        };
+
+        let (next, should_fire) = match prev {
+            None => {
+                if is_bad {
+                    (Some(idx), true)
+                } else {
+                    (None, false)
+                }
+            }
+            Some(alerted) => {
+                if is_clear {
+                    (None, false)
+                } else if is_bad && idx > alerted {
+                    (Some(idx), true)
+                } else {
+                    (Some(alerted), false)
+                }
+            }
+        };
+        self.air_quality_active = Some(next);
+
+        if !should_fire || !self.is_enabled(Kind::AirQuality) {
+            return None;
+        }
+        Some(Alert {
+            kind: Kind::AirQuality,
+            title: format!("🌫 {} air quality in Ljubljana", idx.label()),
+            body: format!(
+                "ARSO {} reports {} air quality ({}).",
+                reading.station,
+                idx.label().to_lowercase(),
+                reading.short_detail()
             ),
         })
     }
@@ -284,7 +352,7 @@ fn alert(kind: Kind, c: &Conditions, fall: Option<f32>) -> Option<Alert> {
                 c.pressure?
             ),
         ),
-        Kind::Nearby => return None,
+        Kind::Nearby | Kind::AirQuality => return None,
     };
     Some(Alert { kind, title, body })
 }
@@ -432,16 +500,58 @@ mod tests {
     #[test]
     fn settings_round_trip() {
         let mut watch = Watch::new(None);
-        assert_eq!(watch.settings(), "frost,wind,rain,pressure,nearby");
+        assert_eq!(
+            watch.settings(),
+            "frost,wind,rain,pressure,nearby,air_quality"
+        );
         watch.set_enabled(Kind::Wind, false);
-        assert_eq!(watch.settings(), "frost,rain,pressure,nearby");
+        assert_eq!(watch.settings(), "frost,rain,pressure,nearby,air_quality");
         let restored = Watch::new(Some(&watch.settings()));
         assert_eq!(restored.enabled, watch.enabled);
-        assert_eq!(Watch::new(Some("")).settings(), "!nearby");
-        assert!(Watch::new(Some("frost,wind,rain,pressure")).is_enabled(Kind::Nearby));
+        assert_eq!(Watch::new(Some("")).settings(), "!nearby,!air_quality");
+        let legacy = Watch::new(Some("frost,wind,rain,pressure"));
+        assert!(legacy.is_enabled(Kind::Nearby));
+        assert!(legacy.is_enabled(Kind::AirQuality));
         watch.set_enabled(Kind::Nearby, false);
-        assert_eq!(watch.settings(), "frost,rain,pressure,!nearby");
-        assert!(!Watch::new(Some(&watch.settings())).is_enabled(Kind::Nearby));
+        watch.set_enabled(Kind::AirQuality, false);
+        assert_eq!(
+            watch.settings(),
+            "frost,rain,pressure,!nearby,!air_quality"
+        );
+        let restored = Watch::new(Some(&watch.settings()));
+        assert!(!restored.is_enabled(Kind::Nearby));
+        assert!(!restored.is_enabled(Kind::AirQuality));
+    }
+
+    #[test]
+    fn air_quality_alert_fires_on_poor_escalates_and_waits_for_clear() {
+        let reading = |pm25: f32| air_quality::Reading {
+            station: "LJ Bežigrad".into(),
+            window: "17:00–18:00".into(),
+            pm25: Some(pm25),
+            pm10: Some(pm25 + 10.0),
+            no2: None,
+            o3: None,
+            co: None,
+        };
+        let mut watch = Watch::new(None);
+        // Baseline: Fair (15) does not alert.
+        assert!(watch.check_air_quality(&reading(15.0)).is_none());
+        // Crosses into Poor (35): fires once.
+        let alert = watch.check_air_quality(&reading(35.0)).unwrap();
+        assert_eq!(alert.kind, Kind::AirQuality);
+        assert_eq!(alert.title, "🌫 Poor air quality in Ljubljana");
+        assert!(alert.body.contains("PM2.5 35"));
+        // Dips to Moderate (22) and returns to Poor (38): stays quiet (hysteresis).
+        assert!(watch.check_air_quality(&reading(22.0)).is_none());
+        assert!(watch.check_air_quality(&reading(38.0)).is_none());
+        // Escalates to Very poor (60): fires escalation alert.
+        let escalated = watch.check_air_quality(&reading(60.0)).unwrap();
+        assert_eq!(escalated.title, "🌫 Very poor air quality in Ljubljana");
+        // Clears to Fair (12), then worsens to Poor (30): fires again.
+        assert!(watch.check_air_quality(&reading(12.0)).is_none());
+        let again = watch.check_air_quality(&reading(30.0)).unwrap();
+        assert_eq!(again.kind, Kind::AirQuality);
     }
 
     #[test]

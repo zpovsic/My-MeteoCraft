@@ -24,10 +24,12 @@ measurements from the HTML and shows them in a native window. It updates itself 
   moon phase disc with illumination and lunar age, current zodiac sun sign, and upcoming
   celestial events (new/full moons including supermoons, solstices/equinoxes, and major
   meteor showers)
-- **Wind:** speed in km/h and m/s with its Beaufort description, and a compass showing
-  where the wind is coming from
-- **Tiles:** air pressure, humidity (with a fill bar), rain and snow depth, each with
-  today's range or extra detail
+- **Wind:** speed in km/h and m/s with its Beaufort description, maximum gusts when
+  reported, and a compass showing where the wind is coming from
+- **Tiles:** air pressure (with 3-hour barometric trend and station-pressure tooltip),
+  humidity (with a fill bar), rain and snow depth, plus ARSO Ljubljana readings for
+  hourly air quality (European AQI with PM2.5, PM10, NO₂, O₃ and CO), visibility, 5 cm
+  ground and soil temperature, and solar radiation
 - **Today's statistics:** minimum, maximum and average for each measurement
 - **All-time records:** with the date and time each was set
 - **Map and graphs:** a dark map of Koseze, from Google Maps when you
@@ -48,7 +50,11 @@ measurements from the HTML and shows them in a native window. It updates itself 
   from Meteosat's infrared picture, because the daylight satellite view turns into city
   lights. Times are Ljubljana time. Like the charts window, it reopens where you last
   left it
-- **Alerts (Windows):** a notification when frost, wind, rain, approaching rain or falling pressure begins.
+- **Live sky cam:** ARSO Ljubljana Bežigrad's 360° rooftop camera (8 compass directions
+  updated every 10 minutes, defaulting to West toward Koseze and Rožnik) with a direction
+  switcher, 360° auto-pan mode, and a full-size viewer window when clicked
+- **Alerts (Windows):** a notification when frost, wind, rain, approaching rain, falling
+  pressure or poor air quality begins.
   Choose which ones under **Alerts** in the header, and send a test notification from the
   same menu. Click a notification to open the window. See [Alerts](#alerts) for the rules
 - Automatic refresh every 5 minutes, with a status badge (Live, Updating, ARSO fallback,
@@ -134,6 +140,7 @@ MeteoCraft checks each new measurement and notifies you when:
 | Rain | any rain falls in the last hour | an hour passes without rain |
 | Rain nearby | rain or snow on the radar comes within 40 km and is getting closer | it is more than 55 km away |
 | Falling pressure | the pressure falls 3 hPa or more within 3 hours | the fall is under 1.5 hPa |
+| Poor air quality | Ljubljana air quality reaches Poor or worse (European AQI), or escalates to a worse band | it improves back to Fair or Good |
 
 The station reports only the average wind, not gusts. Rain nearby uses the radar
 pictures, so it can warn before the station records any rain. The first look after the

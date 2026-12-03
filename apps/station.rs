@@ -20,6 +20,8 @@ pub struct Reading {
 pub struct Wind {
     pub speed: String,
     pub speed_kmh: Option<f32>,
+    /// Maximum gust in the observation window (km/h), when reported by the station.
+    pub gust_kmh: Option<f32>,
     pub direction: String,
     pub direction_deg: Option<f32>,
 }
@@ -165,6 +167,7 @@ pub fn parse(html: &str) -> Result<StationData, FetchError> {
     let direction = first_text(&doc, "#veter-smer").ok_or(FetchError::Layout("wind direction"))?;
     let wind = Wind {
         speed_kmh: speed.split_whitespace().next().and_then(|s| s.parse().ok()),
+        gust_kmh: None,
         direction_deg: direction
             .split_whitespace()
             .rev()
