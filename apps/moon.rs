@@ -1,10 +1,13 @@
 //! Astronomical calculations for the Sun & Moon card: lunar phase, solar zodiac sign,
 //! upcoming lunar syzygies (including Supermoons), solstices/equinoxes, and meteor showers.
 
-use crate::time;
+use crate::{sky, time};
 
 const J2000_UNIX: f64 = 946_728_000.0; // 2000-01-01 12:00:00 UTC
 const SYNODIC_MONTH: f64 = 29.530_588_853;
+/// Ljubljana Koseze coordinates for local solar/twilight ephemeris.
+const KOSEZE_LAT_DEG: f64 = 46.0715;
+const KOSEZE_LON_DEG: f64 = 14.4765;
 
 #[derive(Debug, Clone, Copy)]
 pub struct MoonPhase {
@@ -310,6 +313,213 @@ fn ljubljana_day_end(day: i64) -> i64 {
     time::ljubljana_to_unix(year, month, d, 23, 59, 59)
 }
 
+/// Daily solar geometry for Ljubljana Koseze: civil twilight, sunrise/sunset, golden
+/// hours, solar noon, and current local progress through the day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaylightInfo {
+    /// Civil dawn (sun crosses -6°), in Ljubljana minutes past midnight.
+    pub civil_dawn_min: u32,
+    /// Sunrise (ARSO official value when available, else -0.833° ephemeris).
+    pub sunrise_min: u32,
+    /// Solar noon in Ljubljana minutes past midnight.
+    pub solar_noon_min: u32,
+    /// Sunset (ARSO official value when available, else -0.833° ephemeris).
+    pub sunset_min: u32,
+    /// Civil dusk (sun crosses -6°), in Ljubljana minutes past midnight.
+    pub civil_dusk_min: u32,
+    /// End of morning golden hour (+6° elevation), when reached.
+    pub morning_golden_end_min: Option<u32>,
+    /// Start of evening golden hour (+6° elevation), when reached.
+    pub evening_golden_start_min: Option<u32>,
+    /// Current Ljubljana time in minutes past midnight (`0..1440`).
+    pub now_min: u32,
+}
+
+impl DaylightInfo {
+    /// Computes today's twilight, golden hour, and daylight progress for Ljubljana Koseze.
+    /// Uses ARSO's official sunrise/sunset when available so displayed times always match.
+    pub fn at(unix_utc: i64, arso_sun: Option<sky::SunTimes>) -> Self {
+        let day = time::ljubljana_day(unix_utc);
+        let (year, month, d) = time::civil_from_days(day);
+        let noon_utc = time::ljubljana_to_unix(year, month, d, 12, 0, 0);
+        let tz_offset_min = f64::from(time::ljubljana_offset_minutes(noon_utc));
+
+        let days = (noon_utc as f64 - J2000_UNIX) / 86_400.0;
+        let t = days / 36_525.0;
+
+        let l0 = (280.466_46 + 36_000.769_83 * t).rem_euclid(360.0);
+        let m = (357.529_11 + 35_999.050_29 * t).rem_euclid(360.0);
+        let e = 0.016_708_634 - 0.000_042_037 * t;
+        let c = (1.914_602 - 0.004_817 * t) * m.to_radians().sin()
+            + 0.019_993 * (2.0 * m).to_radians().sin()
+            + 0.000_289 * (3.0 * m).to_radians().sin();
+        let lambda = (l0 + c).to_radians();
+        let eps = (23.439_291 - 0.013_004 * t).to_radians();
+        let dec = (eps.sin() * lambda.sin()).asin();
+
+        let y = (eps * 0.5).tan().powi(2);
+        let l0_rad = l0.to_radians();
+        let m_rad = m.to_radians();
+        let eot_rad = y * (2.0 * l0_rad).sin()
+            - 2.0 * e * m_rad.sin()
+            + 4.0 * e * y * m_rad.sin() * (2.0 * l0_rad).cos()
+            - 0.5 * y * y * (4.0 * l0_rad).sin()
+            - 1.25 * e * e * (2.0 * m_rad).sin();
+        let eot_min = 4.0 * eot_rad.to_degrees();
+
+        let noon_min = 720.0 - 4.0 * KOSEZE_LON_DEG - eot_min + tz_offset_min;
+        let half_span = |alt_deg: f64| -> Option<f64> {
+            let lat = KOSEZE_LAT_DEG.to_radians();
+            let cos_h =
+                (alt_deg.to_radians().sin() - lat.sin() * dec.sin()) / (lat.cos() * dec.cos());
+            if !(-1.0..=1.0).contains(&cos_h) {
+                return None;
+            }
+            Some(4.0 * cos_h.acos().to_degrees())
+        };
+        let clamp_min = |v: f64| v.round().clamp(0.0, 1439.0) as u32;
+
+        let rise_half = half_span(-0.833).unwrap_or(360.0);
+        let twilight_half = half_span(-6.0).unwrap_or(rise_half + 35.0);
+        let golden_half = half_span(6.0);
+
+        let (sunrise_min, sunset_min) = match arso_sun {
+            Some(s) => (s.sunrise_min, s.sunset_min),
+            None => (clamp_min(noon_min - rise_half), clamp_min(noon_min + rise_half)),
+        };
+        let civil_dawn_min = clamp_min(noon_min - twilight_half).min(sunrise_min);
+        let civil_dusk_min = clamp_min(noon_min + twilight_half).max(sunset_min);
+        let morning_golden_end_min =
+            golden_half.map(|h| clamp_min(noon_min - h).max(sunrise_min));
+        let evening_golden_start_min =
+            golden_half.map(|h| clamp_min(noon_min + h).min(sunset_min));
+
+        Self {
+            civil_dawn_min,
+            sunrise_min,
+            solar_noon_min: clamp_min(noon_min),
+            sunset_min,
+            civil_dusk_min,
+            morning_golden_end_min,
+            evening_golden_start_min,
+            now_min: time::ljubljana_minutes(unix_utc),
+        }
+    }
+
+    pub fn sun_times(self) -> sky::SunTimes {
+        sky::SunTimes {
+            sunrise_min: self.sunrise_min,
+            sunset_min: self.sunset_min,
+        }
+    }
+
+    pub fn sunrise(self) -> String {
+        self.sun_times().sunrise()
+    }
+
+    pub fn sunset(self) -> String {
+        self.sun_times().sunset()
+    }
+
+    pub fn daylight_duration(self) -> String {
+        self.sun_times().daylight()
+    }
+
+    pub fn is_daylight(self) -> bool {
+        self.now_min >= self.sunrise_min && self.now_min < self.sunset_min
+    }
+
+    pub fn is_twilight(self) -> bool {
+        (self.now_min >= self.civil_dawn_min && self.now_min < self.sunrise_min)
+            || (self.now_min >= self.sunset_min && self.now_min < self.civil_dusk_min)
+    }
+
+    /// Short live phase and countdown, e.g. `"Daylight · 3 h 12 min left"` or `"Night · sunrise in 12 h 28 min"`.
+    pub fn status_text(self) -> String {
+        let now = self.now_min;
+        if now < self.civil_dawn_min {
+            format!("Night · sunrise in {}", format_span(self.sunrise_min - now))
+        } else if now < self.sunrise_min {
+            format!("Dawn · sunrise in {}", format_span(self.sunrise_min - now))
+        } else if self
+            .morning_golden_end_min
+            .is_some_and(|end| now < end)
+        {
+            format!(
+                "Golden hour · {} left",
+                format_span(self.sunset_min - now)
+            )
+        } else if self
+            .evening_golden_start_min
+            .is_some_and(|start| now >= start && now < self.sunset_min)
+        {
+            format!(
+                "Golden hour · sunset in {}",
+                format_span(self.sunset_min - now)
+            )
+        } else if now < self.sunset_min {
+            format!("Daylight · {} left", format_span(self.sunset_min - now))
+        } else if now < self.civil_dusk_min {
+            format!("Dusk · dark in {}", format_span(self.civil_dusk_min - now))
+        } else {
+            let until_rise = (1440 - now) + self.sunrise_min;
+            format!("Night · sunrise in {}", format_span(until_rise))
+        }
+    }
+
+    /// Compact twilight range label, e.g. `"Twilight 06:52–16:52"`.
+    pub fn twilight_summary(self) -> String {
+        format!(
+            "Twilight {}–{}",
+            format_clock(self.civil_dawn_min),
+            format_clock(self.civil_dusk_min)
+        )
+    }
+
+    /// Full multi-line hover breakdown of today's solar milestones.
+    pub fn tooltip(self) -> String {
+        let mut lines = vec![
+            format!("Civil dawn: {}", format_clock(self.civil_dawn_min)),
+            format!("Sunrise: {}", self.sunrise()),
+        ];
+        if let Some(end) = self.morning_golden_end_min {
+            lines.push(format!(
+                "Morning golden hour: {}–{}",
+                self.sunrise(),
+                format_clock(end)
+            ));
+        }
+        lines.push(format!("Solar noon: {}", format_clock(self.solar_noon_min)));
+        if let Some(start) = self.evening_golden_start_min {
+            lines.push(format!(
+                "Evening golden hour: {}–{}",
+                format_clock(start),
+                self.sunset()
+            ));
+        }
+        lines.push(format!("Sunset: {}", self.sunset()));
+        lines.push(format!("Civil dusk: {}", format_clock(self.civil_dusk_min)));
+        lines.push(format!("Daylight: {}", self.daylight_duration()));
+        lines.join("\n")
+    }
+}
+
+fn format_clock(minutes: u32) -> String {
+    format!("{:02}:{:02}", (minutes / 60) % 24, minutes % 60)
+}
+
+fn format_span(minutes: u32) -> String {
+    let h = minutes / 60;
+    let m = minutes % 60;
+    if h == 0 {
+        format!("{m} min")
+    } else if m == 0 {
+        format!("{h} h")
+    } else {
+        format!("{h} h {m:02} min")
+    }
+}
+
 /// True if an angle advancing forward modulo 360 crossed `target` between `prev` and `curr`.
 fn crossed(prev: f64, curr: f64, target: f64) -> bool {
     let a = (prev - target).rem_euclid(360.0);
@@ -365,5 +575,30 @@ mod tests {
         let solstice = events.iter().find(|e| e.title == "Winter Solstice").unwrap();
         assert_eq!(solstice.days_away, 18);
         assert!(solstice.detail.contains("Dec 21"), "{}", solstice.detail);
+    }
+
+    #[test]
+    fn computes_ljubljana_twilight_and_golden_hours() {
+        // 3 December 2026 17:56 UTC = 18:56 CET (winter night in Ljubljana).
+        let dec3 = utc(2026, 12, 3, 17, 56);
+        let winter = DaylightInfo::at(dec3, None);
+        // Sunrise ~07:26 (446 min), sunset ~16:17 (977 min), civil dawn ~06:51, dusk ~16:52.
+        assert!((443..=449).contains(&winter.sunrise_min), "{}", winter.sunrise());
+        assert!((974..=981).contains(&winter.sunset_min), "{}", winter.sunset());
+        assert!(winter.civil_dawn_min < winter.sunrise_min);
+        assert!(winter.civil_dusk_min > winter.sunset_min);
+        assert!(winter.morning_golden_end_min.unwrap() > winter.sunrise_min);
+        assert!(winter.evening_golden_start_min.unwrap() < winter.sunset_min);
+        assert!(!winter.is_daylight());
+        assert!(winter.status_text().starts_with("Night · sunrise in "));
+
+        // 21 June 2026 10:00 UTC = 12:00 CEST (summer solstice daylight in Ljubljana).
+        let jun21 = utc(2026, 6, 21, 10, 0);
+        let summer = DaylightInfo::at(jun21, None);
+        // Summer sunrise ~05:11 (311 min), sunset ~20:56 (1256 min) -> ~15h45m daylight.
+        assert!((307..=315).contains(&summer.sunrise_min), "{}", summer.sunrise());
+        assert!((1252..=1261).contains(&summer.sunset_min), "{}", summer.sunset());
+        assert!(summer.is_daylight());
+        assert!(summer.status_text().starts_with("Daylight · "));
     }
 }

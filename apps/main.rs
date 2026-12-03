@@ -1726,29 +1726,42 @@ fn astronomy_card(ui: &mut egui::Ui, sun: Option<sky::SunTimes>) {
     });
     ui.add_space(6.0);
 
-    if let Some(sun) = sun {
-        let sun_tip = format!(
-            "Sunrise {} · Sunset {} · Daylight {}",
-            sun.sunrise(),
-            sun.sunset(),
-            sun.daylight()
-        );
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            widgets::sun_horizon(ui, true, 16.0).on_hover_text(&sun_tip);
-            ui.label(RichText::new(sun.sunrise()).size(13.5).color(theme::TEXT))
+    let daylight = moon::DaylightInfo::at(now, sun);
+    let sun_tip = daylight.tooltip();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        widgets::sun_horizon(ui, true, 16.0).on_hover_text(&sun_tip);
+        ui.label(RichText::new(daylight.sunrise()).size(13.5).color(theme::TEXT))
+            .on_hover_text(&sun_tip);
+        ui.add_space(10.0);
+        widgets::sun_horizon(ui, false, 16.0).on_hover_text(&sun_tip);
+        ui.label(RichText::new(daylight.sunset()).size(13.5).color(theme::TEXT))
+            .on_hover_text(&sun_tip);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(muted(daylight.daylight_duration()).size(12.0))
                 .on_hover_text(&sun_tip);
-            ui.add_space(10.0);
-            widgets::sun_horizon(ui, false, 16.0).on_hover_text(&sun_tip);
-            ui.label(RichText::new(sun.sunset()).size(13.5).color(theme::TEXT))
-                .on_hover_text(&sun_tip);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(muted(sun.daylight()).size(12.0))
-                    .on_hover_text(&sun_tip);
-            });
         });
-        ui.add_space(8.0);
-    }
+    });
+    ui.add_space(3.0);
+    widgets::daylight_bar(ui, &daylight).on_hover_text(&sun_tip);
+    ui.horizontal(|ui| {
+        let status_color = if daylight.is_daylight() {
+            theme::WARM
+        } else {
+            theme::MUTED
+        };
+        ui.label(
+            RichText::new(daylight.status_text())
+                .size(11.5)
+                .color(status_color),
+        )
+        .on_hover_text(&sun_tip);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(muted(daylight.twilight_summary()).size(11.5))
+                .on_hover_text(&sun_tip);
+        });
+    });
+    ui.add_space(6.0);
 
     let moon_tip = format!(
         "{} · {}% illuminated · day {:.1} of 29.5",

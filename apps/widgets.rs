@@ -5,7 +5,7 @@ use eframe::egui::{
     Stroke, Ui, Vec2,
 };
 
-use crate::theme;
+use crate::{moon, theme};
 
 pub type CardFn<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 
@@ -338,6 +338,99 @@ pub fn sun_horizon(ui: &mut Ui, rising: bool, size: f32) -> egui::Response {
     let right = Pos2::new(cx + half, arrow_y + dy * 0.5);
     painter.line_segment([left, tip], Stroke::new(1.4, color));
     painter.line_segment([right, tip], Stroke::new(1.4, color));
+
+    response
+}
+
+/// Draws a 24-hour sky bar showing night, civil twilight, golden daylight, solar noon,
+/// and the current local time marker.
+pub fn daylight_bar(ui: &mut Ui, info: &moon::DaylightInfo) -> egui::Response {
+    let width = ui.available_width().max(80.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 14.0), Sense::hover());
+    let painter = ui.painter();
+
+    let bar_h = 6.0;
+    let bar = Rect::from_min_size(
+        Pos2::new(rect.left(), rect.center().y - bar_h * 0.5),
+        Vec2::new(rect.width(), bar_h),
+    );
+    let x_of = |min: u32| bar.left() + bar.width() * (min as f32 / 1440.0).clamp(0.0, 1.0);
+
+    let night_bg = Color32::from_rgb(24, 36, 56);
+    let twilight = Color32::from_rgb(112, 82, 154);
+    let horizon = Color32::from_rgb(249, 115, 22);
+    let noon = Color32::from_rgb(253, 224, 71);
+
+    // Night track base.
+    painter.rect_filled(bar, 3.0, night_bg);
+
+    // Dawn civil twilight -> sunrise.
+    let x_dawn = x_of(info.civil_dawn_min);
+    let x_rise = x_of(info.sunrise_min);
+    let x_noon = x_of(info.solar_noon_min);
+    let x_set = x_of(info.sunset_min);
+    let x_dusk = x_of(info.civil_dusk_min);
+
+    if x_rise > x_dawn {
+        horizontal_gradient(
+            painter,
+            Rect::from_x_y_ranges(x_dawn..=x_rise, bar.y_range()),
+            twilight,
+            horizon,
+        );
+    }
+    if x_noon > x_rise {
+        horizontal_gradient(
+            painter,
+            Rect::from_x_y_ranges(x_rise..=x_noon, bar.y_range()),
+            horizon,
+            noon,
+        );
+    }
+    if x_set > x_noon {
+        horizontal_gradient(
+            painter,
+            Rect::from_x_y_ranges(x_noon..=x_set, bar.y_range()),
+            noon,
+            horizon,
+        );
+    }
+    if x_dusk > x_set {
+        horizontal_gradient(
+            painter,
+            Rect::from_x_y_ranges(x_set..=x_dusk, bar.y_range()),
+            horizon,
+            twilight,
+        );
+    }
+
+    // Subtle border and solar-noon tick.
+    painter.rect_stroke(
+        bar,
+        3.0,
+        Stroke::new(0.8, theme::CARD_STROKE),
+        egui::StrokeKind::Inside,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(x_noon, bar.top() - 1.5),
+            Pos2::new(x_noon, bar.bottom() + 1.5),
+        ],
+        Stroke::new(1.0, Color32::from_white_alpha(120)),
+    );
+
+    // Current-time glowing marker.
+    let now_pos = Pos2::new(x_of(info.now_min), bar.center().y);
+    let dot_color = if info.is_daylight() {
+        noon
+    } else if info.is_twilight() {
+        horizon
+    } else {
+        theme::ACCENT
+    };
+    painter.circle_filled(now_pos, 6.5, dot_color.gamma_multiply(0.28));
+    painter.circle_filled(now_pos, 4.0, dot_color);
+    painter.circle_stroke(now_pos, 4.0, Stroke::new(1.2, Color32::WHITE));
 
     response
 }

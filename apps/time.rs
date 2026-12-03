@@ -22,6 +22,17 @@ pub fn ljubljana_day(time: i64) -> i64 {
     local.div_euclid(86_400)
 }
 
+/// Minutes past midnight (`0..1440`) in Ljubljana local time.
+pub fn ljubljana_minutes(time: i64) -> u32 {
+    let local = time + 3600 * if is_eu_summer_time(time) { 2 } else { 1 };
+    (local.rem_euclid(86_400) / 60) as u32
+}
+
+/// Ljubljana's UTC offset in minutes (`+60` in CET, `+120` in CEST).
+pub fn ljubljana_offset_minutes(time: i64) -> i32 {
+    if is_eu_summer_time(time) { 120 } else { 60 }
+}
+
 /// Converts a Ljubljana wall-clock date and time into seconds since 1970 UTC.
 pub fn ljubljana_to_unix(
     year: i64,
