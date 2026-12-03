@@ -5,6 +5,7 @@ use eframe::egui::ColorImage;
 use image::RgbaImage;
 
 use crate::map::{self, BoxError};
+use crate::time;
 
 /// The overlays are drawn on this zoom level's pixel grid, the map at twice the resolution.
 const ZOOM: u32 = 8;
@@ -429,18 +430,18 @@ fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
 
 /// `2026-10-27T07:50:00Z` (UTC) → seconds since 1970.
 fn parse_iso_time(text: &str) -> Option<i64> {
-    let (date, time) = text.trim().trim_end_matches('Z').split_once('T')?;
+    let (date, clock) = text.trim().trim_end_matches('Z').split_once('T')?;
     let mut date = date.split('-').map(|part| part.parse::<i64>().ok());
     let (year, month, day) = (date.next()??, date.next()??, date.next()??);
-    let mut time = time.split(':').map(|part| part.split('.').next()?.parse::<i64>().ok());
-    let (hours, minutes) = (time.next()??, time.next()??);
-    let seconds = time.next().flatten().unwrap_or(0);
-    Some(days_from_civil(year, month, day) * 86_400 + hours * 3600 + minutes * 60 + seconds)
+    let mut clock = clock.split(':').map(|part| part.split('.').next()?.parse::<i64>().ok());
+    let (hours, minutes) = (clock.next()??, clock.next()??);
+    let seconds = clock.next().flatten().unwrap_or(0);
+    Some(time::days_from_civil(year, month, day) * 86_400 + hours * 3600 + minutes * 60 + seconds)
 }
 
-fn iso_time(time: i64) -> String {
-    let (year, month, day) = civil_from_days(time.div_euclid(86_400));
-    let seconds = time.rem_euclid(86_400);
+fn iso_time(unix: i64) -> String {
+    let (year, month, day) = time::civil_from_days(unix.div_euclid(86_400));
+    let seconds = unix.rem_euclid(86_400);
     format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
         seconds / 3600,
@@ -449,52 +450,7 @@ fn iso_time(time: i64) -> String {
     )
 }
 
-/// "09:10" in Ljubljana, which keeps Central European Time with the EU's summer time.
-pub fn ljubljana_clock(time: i64) -> String {
-    let local = time + 3600 * if is_eu_summer_time(time) { 2 } else { 1 };
-    let seconds = local.rem_euclid(86_400);
-    format!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60)
-}
-
-/// Summer time runs from 01:00 UTC on the last Sunday of March to the same on October's.
-fn is_eu_summer_time(time: i64) -> bool {
-    let (year, _, _) = civil_from_days(time.div_euclid(86_400));
-    let last_sunday_at_one = |month| {
-        let last = days_from_civil(year, month, 31);
-        // 1 January 1970 was a Thursday.
-        let sunday = last - (last + 4).rem_euclid(7);
-        sunday * 86_400 + 3600
-    };
-    (last_sunday_at_one(3)..last_sunday_at_one(10)).contains(&time)
-}
-
-/// Days since 1970-01-01 of a date in the proleptic Gregorian calendar (Howard Hinnant).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
-}
+pub use crate::time::ljubljana_clock;
 
 #[cfg(test)]
 mod tests {
@@ -657,15 +613,5 @@ mod tests {
         let start = parse_iso_time("2026-03-29T01:00:00Z").unwrap();
         assert_eq!(ljubljana_clock(start - 60), "01:59");
         assert_eq!(ljubljana_clock(start), "03:00");
-    }
-
-    #[test]
-    fn calendar_round_trips() {
-        for days in [-719_468, -1, 0, 1, 10_957, 20_753, 60_000] {
-            let (year, month, day) = civil_from_days(days);
-            assert_eq!(days_from_civil(year, month, day), days);
-        }
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
     }
 }

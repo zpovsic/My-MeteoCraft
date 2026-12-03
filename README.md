@@ -46,8 +46,14 @@ measurements from the HTML and shows them in a native window. It updates itself 
 - **Alerts (Windows):** a notification when frost, wind, rain, approaching rain or falling pressure begins.
   Choose which ones under **Alerts** in the header, and send a test notification from the
   same menu. Click a notification to open the window. See [Alerts](#alerts) for the rules
-- Automatic refresh every 5 minutes, with a status badge (Live, Updating or Offline),
-  a countdown and a manual **Refresh** button
+- Automatic refresh every 5 minutes, with a status badge (Live, Updating, ARSO fallback,
+  Stale or Offline), a countdown and a manual **Refresh** button. If the Koseze station
+  is unreachable or stops updating for more than 20 minutes, MeteoCraft automatically falls
+  back to live measurements from the official ARSO Ljubljana Bežigrad station (~3 km east)
+  and clearly indicates this in the header, banner, Now card, footer and taskbar widget
+  (showing an amber indicator dot beside the temperature). If ARSO is also unavailable,
+  outdated readings are flagged as stale and the taskbar shows amber `--`; station alerts
+  are paused until fresh Koseze measurements arrive
 - A dark theme, and a layout that reflows from several columns down to one as the
   window gets narrower
 - **Taskbar widget (Windows):** the current weather symbol and, beside it, the current
@@ -159,11 +165,12 @@ apps/
   main.rs      App state, background downloads, auto-refresh and the dashboard layout
   map.rs       The map of Koseze, from Google Maps or OpenStreetMap, in a dark style
   notify.rs    Shows Windows notifications under MeteoCraft's name and icon
-  sky.rs       The current weather from ARSO's Ljubljana Bežigrad observation
+  sky.rs       Current sky and fallback station readings from ARSO Ljubljana Bežigrad
   sky/
     icon.rs    Draws the weather symbols, for both the header and the taskbar
   station.rs   Downloading and parsing the station page
   theme.rs     Color palette, egui styling and the temperature color scale
+  time.rs      Ljubljana local time (CET/CEST) and elapsed-age formatting
   tray.rs      The taskbar presence: widget, fallback notification-area icon and menu
   tray/
     autostart.rs  The "Start with Windows" entry in the registry's Run key

@@ -6,11 +6,17 @@ pub mod icon;
 
 use std::time::Duration;
 
+use crate::station::{Reading, StationData, Wind};
+use crate::time;
+
 pub const SOURCE: &str = "ARSO · Ljubljana Bežigrad";
 /// ARSO publishes a new observation every 10 minutes.
 pub const PICKUP_PERIOD: Duration = Duration::from_secs(600);
+/// ARSO publishes ~5 minutes after the valid time; older than this means it is stale too.
+pub const STALE_AFTER: i64 = 40 * 60;
 /// ARSO's forecast chart for Ljubljana.
 pub const FORECAST_URL: &str = "https://vreme.arso.gov.si/napoved/Ljubljana/graf";
+pub const SOURCE_URL: &str = "https://meteo.arso.gov.si/";
 const OBSERVATION_URL: &str = "https://meteo.arso.gov.si/uploads/probase/www/observ/surface/text/sl/observationAms_LJUBL-ANA_BEZIGRAD_latest.xml";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +52,14 @@ pub struct Sky {
     pub observed: String,
 }
 
-pub fn fetch() -> Result<Sky, String> {
+#[derive(Debug, Clone, PartialEq)]
+pub struct Observation {
+    pub sky: Option<Sky>,
+    /// Measurements from ARSO Ljubljana Bežigrad, used as fallback when Koseze has no fresh data.
+    pub station: Option<StationData>,
+}
+
+pub fn fetch() -> Result<Observation, String> {
     let mut response = ureq::get(OBSERVATION_URL)
         .header(
             "User-Agent",
@@ -58,7 +71,16 @@ pub fn fetch() -> Result<Sky, String> {
         .body_mut()
         .read_to_string()
         .map_err(|e| e.to_string())?;
-    parse(&xml)
+    parse_observation(&xml)
+}
+
+pub fn parse_observation(xml: &str) -> Result<Observation, String> {
+    let sky = parse(xml).ok();
+    let station = parse_station(xml);
+    if sky.is_none() && station.is_none() {
+        return Err("ARSO reported no observation".into());
+    }
+    Ok(Observation { sky, station })
 }
 
 /// `nn_icon-wwsyn_icon` joins the cloud cover and the weather phenomenon with `_`,
@@ -182,6 +204,167 @@ fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     Some(xml[start..start + len].trim())
 }
 
+/// Extracts weather measurements from the ARSO Bežigrad XML into a `StationData` so it
+/// can stand in when the Koseze station has no fresh data.
+pub fn parse_station(xml: &str) -> Option<StationData> {
+    let temp: f32 = element(xml, "t")?.parse().ok()?;
+    let dew_point: Option<f32> = element(xml, "td").and_then(|v| v.parse().ok());
+    let humidity: Option<f32> = element(xml, "rh").and_then(|v| v.parse().ok());
+    let pressure: Option<f32> = element(xml, "msl").and_then(|v| v.parse().ok());
+
+    let speed_ms: Option<f32> = element(xml, "ff_val").and_then(|v| v.parse().ok());
+    let speed_kmh: Option<f32> = speed_ms
+        .map(|ms| ms * 3.6)
+        .or_else(|| element(xml, "ff_val_kmh").and_then(|v| v.parse().ok()));
+    let direction_deg: Option<f32> = element(xml, "dd_val").and_then(|v| v.parse().ok());
+    let direction_point = element(xml, "dd_icon")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| direction_deg.map(|deg| compass_point(deg).to_owned()))
+        .unwrap_or_else(|| "—".to_owned());
+
+    let feels_like = wind_chill(temp, speed_kmh.unwrap_or(0.0));
+    let atmosphere = vec![
+        Reading {
+            label: "temperatura".to_owned(),
+            value: format!("{temp:.1} °C"),
+        },
+        Reading {
+            label: "zračni tlak".to_owned(),
+            value: pressure.map_or_else(|| "—".to_owned(), |p| format!("{p:.1} hPa")),
+        },
+        Reading {
+            label: "vlažnost zraka".to_owned(),
+            value: humidity.map_or_else(|| "—".to_owned(), |h| format!("{h:.0}%")),
+        },
+        Reading {
+            label: "rosišče".to_owned(),
+            value: dew_point.map_or_else(|| "—".to_owned(), |d| format!("{d:.1} °C")),
+        },
+        Reading {
+            label: "občutek mraza".to_owned(),
+            value: format!("{feels_like:.1} °C"),
+        },
+    ];
+
+    let wind = Wind {
+        speed: match (speed_kmh, speed_ms) {
+            (Some(kmh), Some(ms)) => format!("{kmh:.1} km/h ({ms:.2} m/s)"),
+            (Some(kmh), None) => format!("{kmh:.1} km/h"),
+            _ => "—".to_owned(),
+        },
+        speed_kmh,
+        direction: match direction_deg {
+            Some(deg) => format!("{direction_point} oz. {deg:.0} °"),
+            None => direction_point,
+        },
+        direction_deg,
+    };
+
+    let mut precipitation = Vec::new();
+    if let Some(rain_1h) = element(xml, "tp_1h_acc").and_then(|v| v.parse::<f32>().ok()) {
+        precipitation.push(Reading {
+            label: "padavine v zadnji uri".to_owned(),
+            value: format!("{rain_1h:.1} mm"),
+        });
+    } else if let Some(rain_10m) = element(xml, "rr_val").and_then(|v| v.parse::<f32>().ok()) {
+        precipitation.push(Reading {
+            label: "padavine v 10 min".to_owned(),
+            value: format!("{rain_10m:.1} mm"),
+        });
+    }
+    if let Some(rain_24h) = element(xml, "tp_24h_acc").and_then(|v| v.parse::<f32>().ok()) {
+        precipitation.push(Reading {
+            label: "padavine zadnjih 24h".to_owned(),
+            value: format!("{rain_24h:.1} mm"),
+        });
+    } else if let Some(rain_12h) = element(xml, "tp_12h_acc").and_then(|v| v.parse::<f32>().ok()) {
+        precipitation.push(Reading {
+            label: "padavine zadnjih 12h".to_owned(),
+            value: format!("{rain_12h:.1} mm"),
+        });
+    }
+    let snow = element(xml, "snow")
+        .and_then(|v| v.parse::<f32>().ok())
+        .map_or_else(|| "—".to_owned(), |cm| format!("{cm:.0} cm"));
+    precipitation.push(Reading {
+        label: "višina snežne odeje".to_owned(),
+        value: snow,
+    });
+
+    let valid = element(xml, "valid").unwrap_or_default();
+    let last_measurement = format_valid_local(valid);
+    let measured_at = element(xml, "valid_UTC")
+        .and_then(parse_arso_utc)
+        .or_else(|| parse_arso_local(valid));
+
+    Some(StationData {
+        last_measurement,
+        measured_at,
+        atmosphere,
+        wind,
+        precipitation,
+        daily: Vec::new(),
+        records: Vec::new(),
+    })
+}
+
+/// Standard wind chill (°C) for temperatures at or below 10 °C and wind above 4.8 km/h.
+fn wind_chill(temp_c: f32, wind_kmh: f32) -> f32 {
+    if temp_c <= 10.0 && wind_kmh > 4.8 {
+        let v = wind_kmh.powf(0.16);
+        13.12 + 0.6215 * temp_c - 11.37 * v + 0.3965 * temp_c * v
+    } else {
+        temp_c
+    }
+}
+
+fn compass_point(deg: f32) -> &'static str {
+    const POINTS: [&str; 16] = [
+        "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW",
+        "NW", "NNW",
+    ];
+    POINTS[((deg + 11.25).rem_euclid(360.0) / 22.5) as usize % 16]
+}
+
+/// `"03.12.2026 15:10 CET"` → `"03.12.2026 ob 15:10"`.
+fn format_valid_local(valid: &str) -> String {
+    let mut parts = valid.split_whitespace();
+    match (parts.next(), parts.next()) {
+        (Some(date), Some(clock)) => format!("{date} ob {clock}"),
+        _ => valid.to_owned(),
+    }
+}
+
+/// `"03.12.2026 14:10 UTC"` → Unix seconds UTC.
+fn parse_arso_utc(stamp: &str) -> Option<i64> {
+    let (year, month, day, hours, minutes) = parse_arso_parts(stamp)?;
+    Some(time::days_from_civil(year, month, day) * 86_400 + hours * 3600 + minutes * 60)
+}
+
+/// `"03.12.2026 15:10 CET"` → Unix seconds UTC (via Ljubljana local time).
+fn parse_arso_local(stamp: &str) -> Option<i64> {
+    let (year, month, day, hours, minutes) = parse_arso_parts(stamp)?;
+    Some(time::ljubljana_to_unix(year, month, day, hours, minutes, 0))
+}
+
+fn parse_arso_parts(stamp: &str) -> Option<(i64, i64, i64, i64, i64)> {
+    let mut parts = stamp.split_whitespace();
+    let date = parts.next()?;
+    let clock = parts.next()?;
+    let mut date = date.split('.').map(|p| p.parse::<i64>().ok());
+    let (day, month, year) = (date.next()??, date.next()??, date.next()??);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    let (hours, minutes) = clock.split_once(':')?;
+    let (hours, minutes) = (hours.parse::<i64>().ok()?, minutes.parse::<i64>().ok()?);
+    if !(0..24).contains(&hours) || !(0..60).contains(&minutes) {
+        return None;
+    }
+    Some((year, month, day, hours, minutes))
+}
+
 fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     chars
@@ -245,5 +428,35 @@ mod tests {
     fn rejects_missing_observation() {
         assert!(parse(&observation("", "12:00")).is_err());
         assert!(parse("<html>hello</html>").is_err());
+    }
+
+    #[test]
+    fn parses_arso_fallback_measurements() {
+        let obs = parse_observation(FIXTURE).unwrap();
+        assert!(obs.sky.is_some());
+        let data = obs.station.expect("ARSO measurements parse");
+        assert_eq!(data.last_measurement, "26.10.2026 ob 7:20");
+        assert_eq!(
+            data.measured_at.map(time::ljubljana_clock).as_deref(),
+            Some("07:20")
+        );
+        assert_eq!(data.reading("temperatura").unwrap().value, "2.5 °C");
+        assert_eq!(data.reading("rosišče").unwrap().value, "1.6 °C");
+        assert_eq!(data.reading("vlažnost").unwrap().value, "94%");
+        assert_eq!(data.reading("zračni tlak").unwrap().value, "1022.7 hPa");
+        assert_eq!(data.reading("občutek mraza").unwrap().value, "2.5 °C");
+        assert_eq!(data.wind.direction, "E oz. 80 °");
+        assert_eq!(data.wind.direction_deg, Some(80.0));
+        assert!((data.wind.speed_kmh.unwrap() - 0.73 * 3.6).abs() < 0.05);
+        assert_eq!(data.precipitation("padavine v 10 min").unwrap().value, "0.0 mm");
+        assert_eq!(data.precipitation("padavine zadnjih 12h").unwrap().value, "0.0 mm");
+        assert_eq!(data.precipitation("višina snežne odeje").unwrap().value, "0 cm");
+    }
+
+    #[test]
+    fn wind_chill_applies_when_cold_and_windy() {
+        assert!((wind_chill(-5.0, 20.0) - (-11.6)).abs() < 0.2);
+        assert_eq!(wind_chill(-5.0, 3.0), -5.0);
+        assert_eq!(wind_chill(15.0, 25.0), 15.0);
     }
 }

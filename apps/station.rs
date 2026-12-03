@@ -4,7 +4,11 @@ use std::fmt;
 
 use scraper::{ElementRef, Html, Selector};
 
+use crate::time;
+
 pub const STATION_URL: &str = "https://vreme.zajcek.org/koseze/";
+/// The station normally updates every 5 minutes; older than this means it stopped sending data.
+pub const STALE_AFTER: i64 = 20 * 60;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reading {
@@ -41,9 +45,26 @@ pub struct Record {
     pub max: Option<Extreme>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    Fresh,
+    /// The measurement is older than `STALE_AFTER`; holds its age in seconds.
+    Stale(i64),
+    /// The page did not contain a readable measurement timestamp.
+    Unknown,
+}
+
+impl Freshness {
+    pub fn is_fresh(self) -> bool {
+        matches!(self, Self::Fresh)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StationData {
     pub last_measurement: String,
+    /// Unix timestamp (UTC seconds) parsed from `last_measurement`, when readable.
+    pub measured_at: Option<i64>,
     pub atmosphere: Vec<Reading>,
     pub wind: Wind,
     pub precipitation: Vec<Reading>,
@@ -52,6 +73,22 @@ pub struct StationData {
 }
 
 impl StationData {
+    pub fn freshness(&self, now: i64) -> Freshness {
+        self.freshness_within(now, STALE_AFTER)
+    }
+
+    pub fn freshness_within(&self, now: i64, max_age: i64) -> Freshness {
+        let Some(at) = self.measured_at else {
+            return Freshness::Unknown;
+        };
+        let age = now - at;
+        if age > max_age {
+            Freshness::Stale(age)
+        } else {
+            Freshness::Fresh
+        }
+    }
+
     pub fn reading(&self, label_prefix: &str) -> Option<&Reading> {
         self.atmosphere
             .iter()
@@ -138,14 +175,34 @@ pub fn parse(html: &str) -> Result<StationData, FetchError> {
 
     let precipitation = label_value_rows(&doc, "#padavine tr");
 
+    let measured_at = parse_measurement_time(&last_measurement);
+
     Ok(StationData {
         last_measurement,
+        measured_at,
         atmosphere,
         wind,
         precipitation,
         daily: daily_stats(&doc),
         records: records(&doc),
     })
+}
+
+/// Parses `"03.12.2026 ob 06:34:03"` (Ljubljana local time) into Unix seconds UTC.
+pub fn parse_measurement_time(text: &str) -> Option<i64> {
+    let (date, clock) = text.trim().split_once(" ob ")?;
+    let mut date = date.trim().split('.').map(|part| part.parse::<i64>().ok());
+    let (day, month, year) = (date.next()??, date.next()??, date.next()??);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    let mut clock = clock.trim().split(':').map(|part| part.parse::<i64>().ok());
+    let (hours, minutes) = (clock.next()??, clock.next()??);
+    let seconds = clock.next().flatten().unwrap_or(0);
+    if !(0..24).contains(&hours) || !(0..60).contains(&minutes) || !(0..60).contains(&seconds) {
+        return None;
+    }
+    Some(time::ljubljana_to_unix(year, month, day, hours, minutes, seconds))
 }
 
 fn label_value_rows(doc: &Html, row_selector: &str) -> Vec<Reading> {
@@ -326,5 +383,18 @@ mod tests {
     #[test]
     fn rejects_unrelated_page() {
         assert!(parse("<html><body>hello</body></html>").is_err());
+    }
+
+    #[test]
+    fn parses_measurement_time_and_detects_staleness() {
+        let d = data();
+        // 25.10.2026 ob 15:50:05 CET (after DST ended at 03:00 that morning) = 14:50:05 UTC.
+        let at = d.measured_at.expect("fixture timestamp parses");
+        assert_eq!(time::ljubljana_clock(at), "15:50");
+        assert_eq!(d.freshness(at + 10 * 60), Freshness::Fresh);
+        assert_eq!(d.freshness(at + STALE_AFTER), Freshness::Fresh);
+        assert_eq!(d.freshness(at + STALE_AFTER + 1), Freshness::Stale(STALE_AFTER + 1));
+        assert_eq!(parse_measurement_time(""), None);
+        assert_eq!(parse_measurement_time("not a date"), None);
     }
 }

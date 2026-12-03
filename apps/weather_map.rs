@@ -293,7 +293,7 @@ impl WeatherMap {
             (None, Some(problem)) => format!("⚠ {problem}"),
             (None, None) => "Loading the satellite and radar pictures…".to_owned(),
         };
-        let stale = latest.is_some_and(|frame| now() - frame.radar > STALE);
+        let stale = latest.is_some_and(|frame| crate::time::now() - frame.radar > STALE);
         if stale {
             ui.label(RichText::new(format!("⚠ Newest pictures: {status}")).color(theme::BAD).size(12.5));
         } else {
@@ -441,12 +441,6 @@ impl WeatherMap {
             ctx.request_repaint_after(hold(self.index) - elapsed);
         }
     }
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs() as i64)
 }
 
 /// The time of the picture in a corner of the map.

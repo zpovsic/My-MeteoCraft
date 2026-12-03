@@ -33,6 +33,16 @@ pub enum Command {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Status {
+    #[default]
+    Fresh,
+    /// Showing live ARSO Bežigrad measurements because Koseze is unavailable.
+    Fallback,
+    /// No fresh station data is available.
+    Stale,
+}
+
 /// What the tray's event handlers and the widget report; all but `Command` are
 /// handled by the tray itself.
 enum Event {
@@ -148,7 +158,7 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_icon(render(font.as_ref(), None)?)
+            .with_icon(render(font.as_ref(), None, Status::Fresh)?)
             .build()?;
 
         Ok(Self {
@@ -161,12 +171,12 @@ impl Tray {
         })
     }
 
-    pub fn update(&self, celsius: Option<f32>, sky: Option<&Sky>, tooltip: &str) {
-        if let Ok(icon) = render(self.font.as_ref(), celsius) {
+    pub fn update(&self, celsius: Option<f32>, status: Status, sky: Option<&Sky>, tooltip: &str) {
+        if let Ok(icon) = render(self.font.as_ref(), celsius, status) {
             let _ = self.icon.set_icon(Some(icon));
         }
         if let Some(widget) = &self.widget {
-            widget.update(celsius, sky);
+            widget.update(celsius, status, sky);
         }
         if let Some(tip) = &self.tooltip {
             tip.set_text(tooltip);
@@ -193,8 +203,12 @@ impl Tray {
     }
 }
 
-/// The temperature as shown on the taskbar, e.g. "8°", in its color.
-fn temperature_label(celsius: Option<f32>) -> (String, Color32) {
+/// The temperature as shown on the taskbar, e.g. "8°", in its color, or "--" when
+/// loading or when no fresh data is available.
+fn temperature_label(celsius: Option<f32>, status: Status) -> (String, Color32) {
+    if status == Status::Stale {
+        return ("--".to_owned(), theme::WARM);
+    }
     match celsius {
         Some(t) => (
             format!("{}°", t.round() as i32),
@@ -204,8 +218,8 @@ fn temperature_label(celsius: Option<f32>) -> (String, Color32) {
     }
 }
 
-fn render(font: Option<&FontVec>, celsius: Option<f32>) -> Result<Icon, BadIcon> {
-    let (text, color) = temperature_label(celsius);
+fn render(font: Option<&FontVec>, celsius: Option<f32>, status: Status) -> Result<Icon, BadIcon> {
+    let (text, color) = temperature_label(celsius, status);
     let mut coverage = vec![0.0_f32; SIZE * SIZE];
     match font {
         Some(font) => draw_text(font, &text, &mut coverage),
@@ -213,7 +227,28 @@ fn render(font: Option<&FontVec>, celsius: Option<f32>) -> Result<Icon, BadIcon>
     }
     let mut rgba = vec![0_u8; SIZE * SIZE * 4];
     paint_text(&mut rgba, &coverage, SIZE, color);
+    if status == Status::Fallback {
+        paint_dot(&mut rgba, SIZE, (SIZE as f32 - 5.0, 5.0), 3.0, theme::WARM);
+    }
     Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)
+}
+
+/// Paints a small crisp indicator dot with a dark outline (used to mark fallback data).
+fn paint_dot(rgba: &mut [u8], width: usize, center: (f32, f32), radius: f32, color: Color32) {
+    let height = rgba.len() / (width * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let d = ((x as f32 + 0.5 - center.0).powi(2) + (y as f32 + 0.5 - center.1).powi(2))
+                .sqrt();
+            let halo = (radius + 1.5 - d).clamp(0.0, 1.0) * 0.9;
+            let dot = (radius + 0.5 - d).clamp(0.0, 1.0);
+            if halo > 0.0 || dot > 0.0 {
+                let pixel = &mut rgba[(y * width + x) * 4..][..4];
+                over(pixel, HALO, halo * (1.0 - dot));
+                over(pixel, color, dot);
+            }
+        }
+    }
 }
 
 /// Draws `text` as large as fits, centered. Drops the degree sign if keeping it

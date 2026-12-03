@@ -36,8 +36,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::w;
 
 use super::tooltip::Handle;
-use super::{Command, Event, autostart, dark_mode};
+use super::{Command, Event, Status, autostart, dark_mode};
 use crate::sky::{self, Sky};
+use crate::theme;
 
 const WM_CONTENT: u32 = WM_APP + 1;
 /// From `Win32_UI_Controls`, which is otherwise unused.
@@ -71,9 +72,10 @@ impl Widget {
         })
     }
 
-    pub fn update(&self, celsius: Option<f32>, sky: Option<&Sky>) {
+    pub fn update(&self, celsius: Option<f32>, status: Status, sky: Option<&Sky>) {
         let content = Box::into_raw(Box::new(Content {
             celsius,
+            status,
             sky: sky.cloned(),
         }));
         unsafe {
@@ -96,6 +98,7 @@ impl Drop for Widget {
 #[derive(Default)]
 struct Content {
     celsius: Option<f32>,
+    status: Status,
     sky: Option<Sky>,
 }
 
@@ -574,7 +577,7 @@ fn draw(
     let gap = (h * 0.08).round() as usize;
     let symbol_size = (h * 0.62).round() as usize;
 
-    let (text, color) = super::temperature_label(content.celsius);
+    let (text, color) = super::temperature_label(content.celsius, content.status);
     let glyphs = font
         .map(|font| {
             const PROBE: f32 = 100.0;
@@ -633,6 +636,12 @@ fn draw(
         super::paint_text(&mut rgba, &coverage, width, color);
     }
 
+    if content.status == Status::Fallback {
+        let radius = (h * 0.065).clamp(2.5, 4.5);
+        let center = (width as f32 - pad as f32 * 0.5, h * 0.24);
+        super::paint_dot(&mut rgba, width, center, radius, theme::WARM);
+    }
+
     for pixel in rgba.chunks_mut(4) {
         let alpha = u16::from(pixel[3]);
         let premultiply = |c: u8| ((u16::from(c) * alpha + 127) / 255) as u8;
@@ -670,6 +679,7 @@ mod tests {
         };
         let content = Content {
             celsius: Some(-12.0),
+            status: Status::Fresh,
             sky: Some(Sky {
                 cover: Cover::Clear,
                 precipitation: None,

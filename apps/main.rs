@@ -10,6 +10,7 @@ mod notify;
 mod sky;
 mod station;
 mod theme;
+mod time;
 #[cfg(windows)]
 mod tray;
 mod weather_map;
@@ -23,7 +24,7 @@ use eframe::egui::{
 };
 
 use sky::Sky;
-use station::{FetchError, StationData};
+use station::{FetchError, Freshness, StationData};
 use widgets::{CardFn, caption, card_title, muted};
 
 /// The station page itself refreshes every 5 minutes.
@@ -83,13 +84,15 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 struct MeteoApp {
     ctx: egui::Context,
     data: Option<StationData>,
+    /// Live readings from ARSO Ljubljana Bežigrad, used when Koseze is unavailable or stale.
+    arso: Option<StationData>,
     error: Option<String>,
     pending: Option<Receiver<Result<StationData, FetchError>>>,
     last_fetch: Instant,
     map: Map,
     sky: Option<(Sky, egui::TextureHandle)>,
-    sky_pending: Option<Receiver<Result<Sky, String>>>,
-    /// When the last successful sky observation was requested.
+    sky_pending: Option<Receiver<Result<sky::Observation, String>>>,
+    /// When the last successful ARSO observation was requested.
     sky_fetched: Option<Instant>,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
@@ -109,6 +112,50 @@ struct MeteoApp {
     alerts: alerts::Watch,
     /// Sent when a notification is clicked, from whichever thread Windows reports it on.
     alert_clicks: (Sender<()>, Receiver<()>),
+}
+
+/// Which station's readings are currently shown on the dashboard and tray.
+enum ActiveData<'a> {
+    /// Fresh readings from Ljubljana Koseze.
+    Koseze(&'a StationData),
+    /// Koseze is stale or unreachable; showing live readings from ARSO Ljubljana Bežigrad.
+    ArsoFallback {
+        arso: &'a StationData,
+        /// The last Koseze snapshot, if one was received.
+        koseze: Option<&'a StationData>,
+    },
+    /// Koseze is stale and no fresh ARSO fallback is available either.
+    StaleKoseze(&'a StationData, Freshness),
+}
+
+fn select_active_data<'a>(
+    data: Option<&'a StationData>,
+    arso: Option<&'a StationData>,
+    has_error: bool,
+    now: i64,
+) -> Option<ActiveData<'a>> {
+    let fresh_arso = || {
+        arso.filter(|a| a.freshness_within(now, sky::STALE_AFTER).is_fresh())
+    };
+    if let Some(koseze) = data {
+        let freshness = koseze.freshness(now);
+        if freshness.is_fresh() {
+            return Some(ActiveData::Koseze(koseze));
+        }
+        if let Some(arso) = fresh_arso() {
+            return Some(ActiveData::ArsoFallback {
+                arso,
+                koseze: Some(koseze),
+            });
+        }
+        return Some(ActiveData::StaleKoseze(koseze, freshness));
+    }
+    if has_error
+        && let Some(arso) = fresh_arso()
+    {
+        return Some(ActiveData::ArsoFallback { arso, koseze: None });
+    }
+    None
 }
 
 /// A window's position and inner size, in points.
@@ -294,7 +341,7 @@ impl ChartsWindow {
         }
     }
 
-    fn ui(&self, ui: &mut egui::Ui) {
+    fn ui(&self, ui: &mut egui::Ui, freshness: Option<Freshness>) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Last 24 hours")
@@ -316,6 +363,15 @@ impl ChartsWindow {
         ui.label(muted(format!(
             "Ljubljana Koseze, read from the station's graphs{until}"
         )));
+        if let Some(Freshness::Stale(age)) = freshness {
+            ui.label(
+                RichText::new(format!(
+                    "⚠  No fresh data from the station — last measurement was {}.",
+                    time::format_age(age)
+                ))
+                .color(theme::WARM),
+            );
+        }
         if let Some(err) = &self.error {
             ui.label(
                 RichText::new(format!("⚠  Could not read the graphs: {err}")).color(theme::BAD),
@@ -366,6 +422,7 @@ impl MeteoApp {
                 .ok(),
             ctx,
             data: None,
+            arso: None,
             error: None,
             pending: None,
             last_fetch: Instant::now(),
@@ -405,7 +462,7 @@ impl MeteoApp {
         while let Some(command) = self.tray.as_ref().and_then(tray::Tray::poll) {
             match command {
                 tray::Command::Show => show_window(ctx),
-                tray::Command::Refresh => self.refresh(),
+                tray::Command::Refresh => self.force_refresh(),
                 tray::Command::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -414,22 +471,39 @@ impl MeteoApp {
         }
     }
 
+    /// Which station's readings to display right now, falling back to ARSO
+    /// Ljubljana Bežigrad when Koseze is stale or unreachable.
+    fn active_data(&self, now: i64) -> Option<ActiveData<'_>> {
+        select_active_data(self.data.as_ref(), self.arso.as_ref(), self.error.is_some(), now)
+    }
+
     fn update_tray(&self) {
         #[cfg(windows)]
         if let Some(tray) = &self.tray {
-            let temp = self
-                .data
-                .as_ref()
-                .and_then(|d| number(value_of(d.reading("temperatura"))));
+            let now = time::now();
             let sky = self.sky.as_ref().map(|(sky, _)| sky);
-            let mut tooltip = self
-                .data
-                .as_ref()
-                .map_or_else(|| "MeteoCraft".to_owned(), |d| tray_summary(d, sky));
-            if self.error.is_some() {
+            let (temp, status, mut tooltip) = match self.active_data(now) {
+                Some(ActiveData::Koseze(d)) => (
+                    number(value_of(d.reading("temperatura"))),
+                    tray::Status::Fresh,
+                    tray_summary(d, sky, Freshness::Fresh),
+                ),
+                Some(ActiveData::ArsoFallback { arso, koseze }) => (
+                    number(value_of(arso.reading("temperatura"))),
+                    tray::Status::Fallback,
+                    tray_fallback_summary(arso, koseze, sky, now),
+                ),
+                Some(ActiveData::StaleKoseze(d, freshness)) => (
+                    None,
+                    tray::Status::Stale,
+                    tray_summary(d, sky, freshness),
+                ),
+                None => (None, tray::Status::Fresh, "MeteoCraft".to_owned()),
+            };
+            if self.error.is_some() && !matches!(self.active_data(now), Some(ActiveData::ArsoFallback { .. })) {
                 tooltip.push_str("\nOffline – showing the last data received");
             }
-            tray.update(temp, sky, &tooltip);
+            tray.update(temp, status, sky, &tooltip);
         }
     }
 
@@ -439,6 +513,12 @@ impl MeteoApp {
         } else {
             REFRESH_INTERVAL
         }
+    }
+
+    /// Manual refresh: also re-fetches ARSO right away instead of waiting for its 10-minute cadence.
+    fn force_refresh(&mut self) {
+        self.sky_fetched = None;
+        self.refresh();
     }
 
     fn refresh(&mut self) {
@@ -479,20 +559,27 @@ impl MeteoApp {
         };
         self.sky_pending = None;
         match result {
-            Ok(sky) => {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [SKY_ICON_PIXELS; 2],
-                    &sky::icon::render(&sky, SKY_ICON_PIXELS, 3.0),
-                );
-                let texture =
-                    self.ctx
-                        .load_texture("sky-icon", image, egui::TextureOptions::LINEAR);
-                self.sky = Some((sky, texture));
+            Ok(obs) => {
+                if let Some(sky) = obs.sky {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [SKY_ICON_PIXELS; 2],
+                        &sky::icon::render(&sky, SKY_ICON_PIXELS, 3.0),
+                    );
+                    let texture = self.ctx.load_texture(
+                        "sky-icon",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.sky = Some((sky, texture));
+                }
+                if let Some(station) = obs.station {
+                    self.arso = Some(station);
+                }
                 self.update_tray();
             }
             Err(e) => {
                 // Keep the last observation and try again with the next refresh.
-                eprintln!("sky observation unavailable: {e}");
+                eprintln!("ARSO observation unavailable: {e}");
                 self.sky_fetched = None;
             }
         }
@@ -510,9 +597,11 @@ impl MeteoApp {
         self.pending = None;
         match result {
             Ok(data) => {
-                let conditions = alerts::Conditions::of(&data);
-                for alert in self.alerts.check(Instant::now(), &conditions) {
-                    self.notify(&alert.title, &alert.body);
+                if data.freshness(time::now()).is_fresh() {
+                    let conditions = alerts::Conditions::of(&data);
+                    for alert in self.alerts.check(Instant::now(), &conditions) {
+                        self.notify(&alert.title, &alert.body);
+                    }
                 }
                 self.data = Some(data);
                 self.error = None;
@@ -652,14 +741,47 @@ impl MeteoApp {
                     .strong()
                     .color(theme::TEXT),
             );
-            let subtitle = match &self.data {
-                Some(d) => format!(
-                    "Weather station  ·  last measurement {}",
-                    d.last_measurement.replace(" ob ", " at ")
-                ),
-                None => "Weather station".to_owned(),
+            let now = time::now();
+            let (subtitle, color) = match self.active_data(now) {
+                Some(ActiveData::Koseze(d)) => {
+                    let when = d.last_measurement.replace(" ob ", " at ");
+                    (
+                        format!("Weather station  ·  last measurement {when}"),
+                        theme::MUTED,
+                    )
+                }
+                Some(ActiveData::ArsoFallback { arso, koseze }) => {
+                    let arso_when = arso.last_measurement.replace(" ob ", " at ");
+                    let reason = match koseze {
+                        Some(k) => match k.freshness(now) {
+                            Freshness::Stale(age) => {
+                                format!("Koseze last updated {}", time::format_age(age))
+                            }
+                            _ => "Koseze age unknown".to_owned(),
+                        },
+                        None => "Koseze unreachable".to_owned(),
+                    };
+                    (
+                        format!(
+                            "Showing ARSO · Ljubljana Bežigrad ({arso_when})  ·  {reason}"
+                        ),
+                        theme::WARM,
+                    )
+                }
+                Some(ActiveData::StaleKoseze(d, freshness)) => {
+                    let when = d.last_measurement.replace(" ob ", " at ");
+                    let detail = match freshness {
+                        Freshness::Stale(age) => time::format_age(age),
+                        _ => "age unknown".to_owned(),
+                    };
+                    (
+                        format!("Weather station  ·  last measurement {when} ({detail})"),
+                        theme::WARM,
+                    )
+                }
+                None => ("Weather station".to_owned(), theme::MUTED),
             };
-            ui.label(muted(subtitle).size(13.5));
+            ui.label(RichText::new(subtitle).size(13.5).color(color));
         })
         .response
         .rect
@@ -668,10 +790,57 @@ impl MeteoApp {
     fn status(&self, ui: &mut egui::Ui) {
         if self.pending.is_some() {
             widgets::status_pill(ui, "Updating", theme::ACCENT);
-        } else if let Some(err) = &self.error {
-            widgets::status_pill(ui, "Offline", theme::BAD).on_hover_text(err);
-        } else if self.data.is_some() {
-            widgets::status_pill(ui, "Live", theme::GOOD);
+            return;
+        }
+        let now = time::now();
+        match self.active_data(now) {
+            Some(ActiveData::Koseze(_)) => {
+                if let Some(err) = &self.error {
+                    widgets::status_pill(ui, "Offline", theme::BAD).on_hover_text(err);
+                } else {
+                    widgets::status_pill(ui, "Live", theme::GOOD);
+                }
+            }
+            Some(ActiveData::ArsoFallback { arso, koseze }) => {
+                let arso_when = arso.last_measurement.replace(" ob ", " at ");
+                let hover = match koseze {
+                    Some(k) => match k.freshness(now) {
+                        Freshness::Stale(age) => format!(
+                            "Ljubljana Koseze has no fresh data (last measurement {}). \
+                             Showing live ARSO Ljubljana Bežigrad readings from {arso_when}.",
+                            time::format_age(age),
+                        ),
+                        _ => format!(
+                            "Ljubljana Koseze measurement age is unknown. \
+                             Showing live ARSO Ljubljana Bežigrad readings from {arso_when}."
+                        ),
+                    },
+                    None => format!(
+                        "Ljubljana Koseze could not be reached. \
+                         Showing live ARSO Ljubljana Bežigrad readings from {arso_when}."
+                    ),
+                };
+                widgets::status_pill(ui, "ARSO fallback", theme::WARM).on_hover_text(hover);
+            }
+            Some(ActiveData::StaleKoseze(_, freshness)) => {
+                if let Some(err) = &self.error {
+                    widgets::status_pill(ui, "Offline", theme::BAD).on_hover_text(err);
+                } else {
+                    let hover = match freshness {
+                        Freshness::Stale(age) => format!(
+                            "No fresh data from the station — last measurement was {}",
+                            time::format_age(age)
+                        ),
+                        _ => "Could not tell when the last measurement was taken".to_owned(),
+                    };
+                    widgets::status_pill(ui, "Stale", theme::WARM).on_hover_text(hover);
+                }
+            }
+            None => {
+                if let Some(err) = &self.error {
+                    widgets::status_pill(ui, "Offline", theme::BAD).on_hover_text(err);
+                }
+            }
         }
     }
 
@@ -694,7 +863,7 @@ impl MeteoApp {
     fn refresh_button(&mut self, ui: &mut egui::Ui) {
         let button = egui::Button::new(RichText::new("⟳  Refresh").strong());
         if ui.add_enabled(self.pending.is_none(), button).clicked() {
-            self.refresh();
+            self.force_refresh();
         }
     }
 
@@ -750,19 +919,42 @@ impl MeteoApp {
         let _ = (title, body);
     }
 
-    fn footer(ui: &mut egui::Ui) {
+    fn footer(&self, ui: &mut egui::Ui) {
+        let fallback = matches!(
+            self.active_data(time::now()),
+            Some(ActiveData::ArsoFallback { .. })
+        );
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                muted(
-                    "Unofficial data from a private LaCrosse WS2300 station, not part of the ARSO \
-                     network. For information only.",
-                )
-                .size(12.0),
-            );
-            ui.hyperlink_to(
-                RichText::new("vreme.zajcek.org/koseze ↗").size(12.0),
-                station::STATION_URL,
-            );
+            if fallback {
+                ui.label(
+                    muted(
+                        "Fallback readings from ARSO Ljubljana Bežigrad (~3 km east) while \
+                         Koseze station data is unavailable.",
+                    )
+                    .size(12.0),
+                );
+                ui.hyperlink_to(
+                    RichText::new("meteo.arso.gov.si ↗").size(12.0),
+                    sky::SOURCE_URL,
+                );
+                ui.label(muted("·").size(12.0));
+                ui.hyperlink_to(
+                    RichText::new("vreme.zajcek.org/koseze ↗").size(12.0),
+                    station::STATION_URL,
+                );
+            } else {
+                ui.label(
+                    muted(
+                        "Unofficial data from a private LaCrosse WS2300 station, not part of the \
+                         ARSO network. For information only.",
+                    )
+                    .size(12.0),
+                );
+                ui.hyperlink_to(
+                    RichText::new("vreme.zajcek.org/koseze ↗").size(12.0),
+                    station::STATION_URL,
+                );
+            }
         });
     }
 }
@@ -831,26 +1023,106 @@ impl eframe::App for MeteoApp {
                     .inner_margin(Margin::symmetric(28, 10)),
             )
             .show_separator_line(false)
-            .show(ui, Self::footer);
+            .show(ui, |ui| self.footer(ui));
 
         let has_tray = self.has_tray();
+        let now = time::now();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG))
             .show(ui, |ui| {
-                let Some(data) = &self.data else {
+                if self.active_data(now).is_none() {
                     self.placeholder(ui);
                     return;
-                };
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .show(ui, |ui| {
                         egui::Frame::new()
                             .inner_margin(Margin::symmetric(28, 20))
                             .show(ui, |ui| {
-                                if let Some(err) = &self.error {
-                                    error_banner(ui, err);
-                                }
-                                dashboard(ui, data, &self.map, &mut self.weather, has_tray);
+                                let active = select_active_data(
+                                    self.data.as_ref(),
+                                    self.arso.as_ref(),
+                                    self.error.is_some(),
+                                    now,
+                                );
+                                let (data, mode, koseze_records) = match active {
+                                    Some(ActiveData::Koseze(d)) => {
+                                        if let Some(err) = &self.error {
+                                            banner(
+                                                ui,
+                                                theme::BAD,
+                                                &format!("⚠  Showing the last data received. {err}"),
+                                            );
+                                        }
+                                        (d, DisplayMode::Live, None)
+                                    }
+                                    Some(ActiveData::ArsoFallback { arso, koseze }) => {
+                                        let arso_when = arso.last_measurement.replace(" ob ", " at ");
+                                        let message = match koseze {
+                                            Some(k) => match k.freshness(now) {
+                                                Freshness::Stale(age) => format!(
+                                                    "⚠  Koseze station data is outdated (last \
+                                                     measurement {}, {}). Showing live data from \
+                                                     ARSO Ljubljana Bežigrad ({arso_when}) instead.",
+                                                    k.last_measurement.replace(" ob ", " at "),
+                                                    time::format_age(age),
+                                                ),
+                                                _ => format!(
+                                                    "⚠  Koseze station data age is unknown. \
+                                                     Showing live data from ARSO Ljubljana \
+                                                     Bežigrad ({arso_when}) instead."
+                                                ),
+                                            },
+                                            None => format!(
+                                                "⚠  Koseze station is unreachable. Showing live \
+                                                 data from ARSO Ljubljana Bežigrad ({arso_when}) \
+                                                 instead."
+                                            ),
+                                        };
+                                        banner(ui, theme::WARM, &message);
+                                        (arso, DisplayMode::ArsoFallback, koseze)
+                                    }
+                                    Some(ActiveData::StaleKoseze(d, freshness)) => {
+                                        if let Some(err) = &self.error {
+                                            banner(
+                                                ui,
+                                                theme::BAD,
+                                                &format!("⚠  Showing the last data received. {err}"),
+                                            );
+                                        } else if let Freshness::Stale(age) = freshness {
+                                            banner(
+                                                ui,
+                                                theme::WARM,
+                                                &format!(
+                                                    "⚠  No fresh data from the station — last \
+                                                     measurement was {} ({}). The readings below \
+                                                     are outdated.",
+                                                    d.last_measurement.replace(" ob ", " at "),
+                                                    time::format_age(age),
+                                                ),
+                                            );
+                                        } else {
+                                            banner(
+                                                ui,
+                                                theme::WARM,
+                                                "⚠  Could not tell how fresh the station data is \
+                                                 — the last measurement time could not be read.",
+                                            );
+                                        }
+                                        (d, DisplayMode::Stale, None)
+                                    }
+                                    None => return,
+                                };
+                                dashboard(
+                                    ui,
+                                    data,
+                                    mode,
+                                    koseze_records,
+                                    &self.map,
+                                    &mut self.weather,
+                                    has_tray,
+                                );
                             });
                     });
             });
@@ -892,12 +1164,13 @@ impl MeteoApp {
 
     fn show_charts(&mut self, ctx: &egui::Context) {
         let Some(charts) = &self.charts else { return };
+        let freshness = self.data.as_ref().map(|d| d.freshness(time::now()));
         let (close, placement) = charts.opening.show(
             ctx,
             ChartsWindow::viewport_id(),
             "MeteoCraft – Last 24 hours",
             Vec2::new(480.0, 400.0),
-            |ui| charts.ui(ui),
+            |ui| charts.ui(ui, freshness),
         );
         if placement.is_some() {
             self.charts_placement = placement;
@@ -958,74 +1231,129 @@ impl MeteoApp {
                 }
                 ui.add_space(8.0);
                 if ui.button("⟳  Try again").clicked() {
-                    self.refresh();
+                    self.force_refresh();
                 }
             }
         });
     }
 }
 
-fn error_banner(ui: &mut egui::Ui, err: &str) {
+fn banner(ui: &mut egui::Ui, color: egui::Color32, message: &str) {
     egui::Frame::new()
-        .fill(theme::BAD.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0, theme::BAD.gamma_multiply(0.5)))
+        .fill(color.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.5)))
         .corner_radius(10)
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(format!("⚠  Showing the last data received. {err}"))
-                    .color(theme::BAD),
-            );
+            ui.label(RichText::new(message).color(color));
         });
     ui.add_space(12.0);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DisplayMode {
+    Live,
+    ArsoFallback,
+    Stale,
 }
 
 fn dashboard(
     ui: &mut egui::Ui,
     data: &StationData,
+    mode: DisplayMode,
+    koseze_backup: Option<&StationData>,
     map: &Map,
     weather: &mut weather_map::WeatherMap,
     has_tray: bool,
 ) {
+    let is_arso = mode == DisplayMode::ArsoFallback;
     widgets::card_rows(
         ui,
         "overview",
         420.0,
         vec![
-            Box::new(|ui| now_card(ui, data)),
+            Box::new(move |ui| now_card(ui, data, mode)),
             Box::new(|ui| wind_card(ui, &data.wind)),
         ],
     );
 
     let metrics: Vec<CardFn> = vec![
-        Box::new(|ui| pressure_tile(ui, data)),
-        Box::new(|ui| humidity_tile(ui, data)),
+        Box::new(move |ui| pressure_tile(ui, data, is_arso)),
+        Box::new(move |ui| humidity_tile(ui, data, is_arso)),
         Box::new(|ui| precipitation_tile(ui, data)),
         Box::new(|ui| snow_tile(ui, data)),
     ];
     widgets::card_rows(ui, "metrics", 210.0, metrics);
 
-    widgets::card_rows(ui, "daily", 0.0, vec![Box::new(|ui| daily_stats(ui, data))]);
-    widgets::card_rows(ui, "records", 0.0, vec![Box::new(|ui| records(ui, data))]);
+    if !data.daily.is_empty() {
+        widgets::card_rows(ui, "daily", 0.0, vec![Box::new(|ui| daily_stats(ui, data))]);
+    }
+    if !data.records.is_empty() {
+        widgets::card_rows(
+            ui,
+            "records",
+            0.0,
+            vec![Box::new(|ui| records(ui, data, "All-time records"))],
+        );
+    } else if let Some(koseze) = koseze_backup.filter(|k| !k.records.is_empty()) {
+        widgets::card_rows(
+            ui,
+            "records",
+            0.0,
+            vec![Box::new(|ui| {
+                records(ui, koseze, "All-time records (Koseze)")
+            })],
+        );
+    }
 
     let maps: Vec<CardFn> = vec![
         Box::new(move |ui| map_card(ui, map, has_tray)),
         Box::new(|ui| weather.card(ui)),
     ];
     widgets::card_rows(ui, "maps", 300.0, maps);
-    let graphs: Vec<CardFn> = vec![
-        Box::new(|ui| image_card(ui, "📈", "Temperature and wind chill", "graf.png")),
-        Box::new(|ui| image_card(ui, "📉", "Air pressure", "graf_tlak.png")),
-    ];
-    widgets::card_rows(ui, "graphs", 300.0, graphs);
+
+    if !is_arso || koseze_backup.is_some() {
+        let (temp_title, pressure_title) = if is_arso {
+            (
+                "Temperature and wind chill (Koseze)",
+                "Air pressure (Koseze)",
+            )
+        } else {
+            ("Temperature and wind chill", "Air pressure")
+        };
+        let graphs: Vec<CardFn> = vec![
+            Box::new(move |ui| image_card(ui, "📈", temp_title, "graf.png")),
+            Box::new(move |ui| image_card(ui, "📉", pressure_title, "graf_tlak.png")),
+        ];
+        widgets::card_rows(ui, "graphs", 300.0, graphs);
+    }
 }
 
-fn now_card(ui: &mut egui::Ui, data: &StationData) {
-    card_title(ui, "🌡", "Now");
+fn now_card(ui: &mut egui::Ui, data: &StationData, mode: DisplayMode) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("🌡").size(17.0).color(theme::ACCENT));
+        ui.label(RichText::new("Now").size(16.0).strong().color(theme::TEXT));
+        match mode {
+            DisplayMode::Live => {}
+            DisplayMode::ArsoFallback => {
+                ui.add_space(6.0);
+                widgets::status_pill(ui, "ARSO Bežigrad", theme::WARM);
+            }
+            DisplayMode::Stale => {
+                ui.add_space(6.0);
+                widgets::status_pill(ui, "Not fresh", theme::WARM);
+            }
+        }
+    });
+    ui.add_space(6.0);
     let temp_text = value_of(data.reading("temperatura"));
     let temp = number(temp_text);
-    let temp_color = temp.map_or(theme::TEXT, theme::temperature_color);
+    let temp_color = if mode == DisplayMode::Stale {
+        theme::MUTED
+    } else {
+        temp.map_or(theme::TEXT, theme::temperature_color)
+    };
 
     ui.horizontal(|ui| {
         ui.label(RichText::new(temp_text).size(64.0).color(temp_color));
@@ -1095,7 +1423,7 @@ fn wind_card(ui: &mut egui::Ui, wind: &station::Wind) {
     });
 }
 
-fn pressure_tile(ui: &mut egui::Ui, data: &StationData) {
+fn pressure_tile(ui: &mut egui::Ui, data: &StationData, is_arso: bool) {
     let detail = data
         .daily_stat("tlak")
         .and_then(|s| {
@@ -1105,7 +1433,13 @@ fn pressure_tile(ui: &mut egui::Ui, data: &StationData) {
                 s.max.as_deref()?
             ))
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            if is_arso {
+                "ARSO Bežigrad · sea level".to_owned()
+            } else {
+                String::new()
+            }
+        });
     widgets::metric(
         ui,
         "⏲",
@@ -1116,7 +1450,7 @@ fn pressure_tile(ui: &mut egui::Ui, data: &StationData) {
     );
 }
 
-fn humidity_tile(ui: &mut egui::Ui, data: &StationData) {
+fn humidity_tile(ui: &mut egui::Ui, data: &StationData, is_arso: bool) {
     let value = value_of(data.reading("vlažnost"));
     let detail = data
         .daily_stat("vlaga")
@@ -1127,7 +1461,13 @@ fn humidity_tile(ui: &mut egui::Ui, data: &StationData) {
                 s.max.as_deref()?
             ))
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            if is_arso {
+                "ARSO Bežigrad".to_owned()
+            } else {
+                String::new()
+            }
+        });
     widgets::metric(ui, "💧", "Humidity", theme::HUMID, value, &detail);
     if let Some(h) = number(value) {
         ui.add_space(4.0);
@@ -1141,25 +1481,29 @@ fn humidity_tile(ui: &mut egui::Ui, data: &StationData) {
 }
 
 fn precipitation_tile(ui: &mut egui::Ui, data: &StationData) {
-    widgets::metric(
-        ui,
-        "☔",
-        "Rain, last hour",
-        theme::COLD,
-        value_of(data.precipitation("padavine v zadnji uri")),
-        &format!(
-            "last 24 h: {}",
-            value_of(data.precipitation("padavine zadnjih 24h"))
-        ),
-    );
+    let (title, recent) = if let Some(r) = data.precipitation("padavine v zadnji uri") {
+        ("Rain, last hour", r.value.as_str())
+    } else if let Some(r) = data.precipitation("padavine v 10 min") {
+        ("Rain, last 10 min", r.value.as_str())
+    } else {
+        ("Rain, last hour", "—")
+    };
+    let detail = if let Some(r) = data.precipitation("padavine zadnjih 24h") {
+        format!("last 24 h: {}", r.value)
+    } else if let Some(r) = data.precipitation("padavine zadnjih 12h") {
+        format!("last 12 h: {}", r.value)
+    } else {
+        "last 24 h: —".to_owned()
+    };
+    widgets::metric(ui, "☔", title, theme::COLD, recent, &detail);
 }
 
 fn snow_tile(ui: &mut egui::Ui, data: &StationData) {
     let value = value_of(data.precipitation("višina snežne odeje"));
-    let detail = if number(value).is_some() {
-        "snow cover"
-    } else {
-        "no snow reported"
+    let detail = match number(value) {
+        Some(cm) if cm > 0.0 => "snow cover",
+        Some(_) => "no snow",
+        None => "no snow reported",
     };
     widgets::metric(ui, "❄", "Snow depth", theme::SNOW, value, detail);
 }
@@ -1195,8 +1539,8 @@ fn daily_stats(ui: &mut egui::Ui, data: &StationData) {
         });
 }
 
-fn records(ui: &mut egui::Ui, data: &StationData) {
-    card_title(ui, "🏆", "All-time records");
+fn records(ui: &mut egui::Ui, data: &StationData, title: &str) {
+    card_title(ui, "🏆", title);
     let col_width = (ui.available_width() / 3.0 - 16.0).max(90.0);
     let date_inline = ui.available_width() > 760.0;
     egui::Grid::new("records")
@@ -1303,7 +1647,7 @@ fn image_card(ui: &mut egui::Ui, icon: &str, title: &str, path: &str) {
 
 /// Tray tooltip, e.g. "Ljubljana Koseze: 8.5 °C / Humidity 87% · wind 0.0 km/h WNW / …".
 #[cfg(windows)]
-fn tray_summary(data: &StationData, sky: Option<&Sky>) -> String {
+fn tray_summary(data: &StationData, sky: Option<&Sky>, freshness: Freshness) -> String {
     let wind = match data.wind.speed_kmh {
         Some(kmh) => format!(
             "{kmh:.1} km/h {}",
@@ -1316,11 +1660,57 @@ fn tray_summary(data: &StationData, sky: Option<&Sky>) -> String {
         None => data.wind.speed.clone(),
     };
     let sky = sky.map_or_else(String::new, |sky| format!(" · {}", sky.description));
+    let measured = data.last_measurement.replace(" ob ", " at ");
+    match freshness {
+        Freshness::Fresh => format!(
+            "Ljubljana Koseze: {}{sky}\nHumidity {} · wind {wind}\nMeasured {measured}",
+            value_of(data.reading("temperatura")),
+            value_of(data.reading("vlažnost")),
+        ),
+        Freshness::Stale(age) => format!(
+            "Ljubljana Koseze: no fresh data (was {}){sky}\nLast measurement {measured} ({})",
+            value_of(data.reading("temperatura")),
+            time::format_age(age),
+        ),
+        Freshness::Unknown => format!(
+            "Ljubljana Koseze: data freshness unknown ({}){sky}\nLast measurement {measured}",
+            value_of(data.reading("temperatura")),
+        ),
+    }
+}
+
+/// Tray tooltip when showing ARSO Ljubljana Bežigrad fallback readings.
+#[cfg(windows)]
+fn tray_fallback_summary(
+    arso: &StationData,
+    koseze: Option<&StationData>,
+    sky: Option<&Sky>,
+    now: i64,
+) -> String {
+    let wind = match arso.wind.speed_kmh {
+        Some(kmh) => format!(
+            "{kmh:.1} km/h {}",
+            arso.wind
+                .direction
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+        ),
+        None => arso.wind.speed.clone(),
+    };
+    let sky = sky.map_or_else(String::new, |sky| format!(" · {}", sky.description));
+    let measured = arso.last_measurement.replace(" ob ", " at ");
+    let reason = match koseze {
+        Some(k) => match k.freshness(now) {
+            Freshness::Stale(age) => format!("Koseze last updated {}", time::format_age(age)),
+            _ => "Koseze age unknown".to_owned(),
+        },
+        None => "Koseze unreachable".to_owned(),
+    };
     format!(
-        "Ljubljana Koseze: {}{sky}\nHumidity {} · wind {wind}\nMeasured {}",
-        value_of(data.reading("temperatura")),
-        value_of(data.reading("vlažnost")),
-        data.last_measurement.replace(" ob ", " at "),
+        "ARSO · Ljubljana Bežigrad: {}{sky}\nHumidity {} · wind {wind}\nMeasured {measured} ({reason})",
+        value_of(arso.reading("temperatura")),
+        value_of(arso.reading("vlažnost")),
     )
 }
 
@@ -1350,8 +1740,11 @@ fn conditions(data: &StationData) -> String {
         Some(_) => "Hot",
         None => "No reading",
     };
-    let raining =
-        number(value_of(data.precipitation("padavine v zadnji uri"))).is_some_and(|mm| mm > 0.0);
+    let raining = number(value_of(
+        data.precipitation("padavine v zadnji uri")
+            .or_else(|| data.precipitation("padavine v 10 min")),
+    ))
+    .is_some_and(|mm| mm > 0.0);
     let humid = number(value_of(data.reading("vlažnost"))).is_some_and(|h| h >= 85.0);
     match (raining, humid) {
         (true, _) => format!("{feel}, rain falling"),
@@ -1465,5 +1858,50 @@ mod tests {
         let a = theme::temperature_color(9.99);
         let b = theme::temperature_color(10.01);
         assert!(a.r().abs_diff(b.r()) < 3 && a.g().abs_diff(b.g()) < 3);
+    }
+
+    #[test]
+    fn selects_arso_fallback_only_when_koseze_is_unavailable_or_stale() {
+        let now = 1_800_000_000;
+        let sample = |measured_at| StationData {
+            last_measurement: "03.12.2026 ob 15:10".to_owned(),
+            measured_at: Some(measured_at),
+            atmosphere: Vec::new(),
+            wind: station::Wind {
+                speed: String::new(),
+                speed_kmh: None,
+                direction: String::new(),
+                direction_deg: None,
+            },
+            precipitation: Vec::new(),
+            daily: Vec::new(),
+            records: Vec::new(),
+        };
+        let fresh_koseze = sample(now - 60);
+        let stale_koseze = sample(now - station::STALE_AFTER - 60);
+        let fresh_arso = sample(now - 600);
+        let stale_arso = sample(now - sky::STALE_AFTER - 60);
+
+        assert!(matches!(
+            select_active_data(Some(&fresh_koseze), Some(&fresh_arso), false, now),
+            Some(ActiveData::Koseze(_))
+        ));
+        assert!(matches!(
+            select_active_data(Some(&stale_koseze), Some(&fresh_arso), false, now),
+            Some(ActiveData::ArsoFallback { koseze: Some(_), .. })
+        ));
+        assert!(matches!(
+            select_active_data(None, Some(&fresh_arso), true, now),
+            Some(ActiveData::ArsoFallback { koseze: None, .. })
+        ));
+        assert!(select_active_data(None, Some(&fresh_arso), false, now).is_none());
+        assert!(matches!(
+            select_active_data(Some(&stale_koseze), Some(&stale_arso), false, now),
+            Some(ActiveData::StaleKoseze(_, Freshness::Stale(_)))
+        ));
+        assert!(matches!(
+            select_active_data(Some(&stale_koseze), None, false, now),
+            Some(ActiveData::StaleKoseze(_, Freshness::Stale(_)))
+        ));
     }
 }
