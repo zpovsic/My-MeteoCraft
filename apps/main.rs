@@ -5,6 +5,7 @@ mod app_window;
 mod charts;
 mod history;
 mod map;
+mod moon;
 #[cfg(windows)]
 mod notify;
 mod sky;
@@ -91,6 +92,8 @@ struct MeteoApp {
     last_fetch: Instant,
     map: Map,
     sky: Option<(Sky, egui::TextureHandle)>,
+    /// Today's sunrise and sunset for Ljubljana from ARSO.
+    sun: Option<sky::SunTimes>,
     sky_pending: Option<Receiver<Result<sky::Observation, String>>>,
     /// When the last successful ARSO observation was requested.
     sky_fetched: Option<Instant>,
@@ -525,6 +528,7 @@ impl MeteoApp {
             pending: None,
             last_fetch: Instant::now(),
             sky: None,
+            sun: None,
             sky_pending: None,
             sky_fetched: None,
             quitting: false,
@@ -674,6 +678,9 @@ impl MeteoApp {
                 }
                 if let Some(station) = obs.station {
                     self.arso = Some(station);
+                }
+                if let Some(sun) = obs.sun {
+                    self.sun = Some(sun);
                 }
                 self.update_tray();
             }
@@ -1226,6 +1233,7 @@ impl eframe::App for MeteoApp {
                                     mode,
                                     koseze_backup: koseze_records,
                                     arso_history: &self.arso_history,
+                                    sun: self.sun,
                                 };
                                 dashboard(
                                     ui,
@@ -1402,6 +1410,7 @@ struct DashboardView<'a> {
     mode: DisplayMode,
     koseze_backup: Option<&'a StationData>,
     arso_history: &'a ArsoHistory,
+    sun: Option<sky::SunTimes>,
 }
 
 fn dashboard(
@@ -1413,20 +1422,26 @@ fn dashboard(
 ) {
     let data = view.data;
     let mode = view.mode;
+    let sun = view.sun;
     let is_arso = mode == DisplayMode::ArsoFallback;
+    let arso_today = if is_arso {
+        view.arso_history.history.as_ref()
+    } else {
+        None
+    };
     widgets::card_rows(
         ui,
         "overview",
         420.0,
         vec![
-            Box::new(move |ui| now_card(ui, data, mode)),
+            Box::new(move |ui| now_card(ui, data, mode, arso_today, sun)),
             Box::new(move |ui| wind_card(ui, &data.wind, is_arso)),
         ],
     );
 
     let metrics: Vec<CardFn> = vec![
-        Box::new(move |ui| pressure_tile(ui, data, is_arso)),
-        Box::new(move |ui| humidity_tile(ui, data, is_arso)),
+        Box::new(move |ui| pressure_tile(ui, data, is_arso, arso_today)),
+        Box::new(move |ui| humidity_tile(ui, data, is_arso, arso_today)),
         Box::new(|ui| precipitation_tile(ui, data)),
         Box::new(|ui| snow_tile(ui, data)),
     ];
@@ -1475,7 +1490,13 @@ fn dashboard(
     }
 }
 
-fn now_card(ui: &mut egui::Ui, data: &StationData, mode: DisplayMode) {
+fn now_card(
+    ui: &mut egui::Ui,
+    data: &StationData,
+    mode: DisplayMode,
+    arso_history: Option<&history::History>,
+    sun: Option<sky::SunTimes>,
+) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("🌡").size(17.0).color(theme::ACCENT));
         ui.label(RichText::new("Now").size(16.0).strong().color(theme::TEXT));
@@ -1500,6 +1521,9 @@ fn now_card(ui: &mut egui::Ui, data: &StationData, mode: DisplayMode) {
         temp.map_or(theme::TEXT, theme::temperature_color)
     };
 
+    let moon = moon::MoonPhase::at(time::now());
+    let wide = ui.available_width() >= 450.0;
+
     ui.horizontal(|ui| {
         ui.label(RichText::new(temp_text).size(64.0).color(temp_color));
         ui.add_space(8.0);
@@ -1519,18 +1543,96 @@ fn now_card(ui: &mut egui::Ui, data: &StationData, mode: DisplayMode) {
                 value_of(data.reading("rosišče"))
             )));
         });
+        if wide {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                ui.add_space(8.0);
+                if let Some(sun) = sun {
+                    let sun_tip = format!(
+                        "Sunrise {} · Sunset {} · Daylight {}",
+                        sun.sunrise(),
+                        sun.sunset(),
+                        sun.daylight()
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(RichText::new(sun.sunset()).size(13.0).color(theme::TEXT))
+                            .on_hover_text(&sun_tip);
+                        widgets::sun_horizon(ui, false, 16.0).on_hover_text(&sun_tip);
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(sun.sunrise()).size(13.0).color(theme::TEXT))
+                            .on_hover_text(&sun_tip);
+                        widgets::sun_horizon(ui, true, 16.0).on_hover_text(&sun_tip);
+                    });
+                    ui.label(muted(format!("Daylight {}", sun.daylight())).size(12.5))
+                        .on_hover_text(&sun_tip);
+                }
+                let moon_tip = format!(
+                    "{} · {}% illuminated · day {:.1} of 29.5",
+                    moon.name(),
+                    moon.percent(),
+                    moon.age_days
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(muted(format!("{} · {}%", moon.name(), moon.percent())).size(12.5))
+                        .on_hover_text(&moon_tip);
+                    widgets::moon_disc(ui, moon.angle_deg as f32, 16.0).on_hover_text(&moon_tip);
+                });
+            });
+        }
     });
 
-    if let Some(stat) = data.daily_stat("temperatura") {
+    let today_stat = data
+        .daily_stat("temperatura")
+        .or_else(|| arso_history.and_then(|h| h.today_stat("temperatura")));
+    if let Some(stat) = today_stat {
         let min = stat.min.as_deref().and_then(number);
         let max = stat.max.as_deref().and_then(number);
-        if let (Some(min), Some(max)) = (min, max) {
+        if let (Some(mut min), Some(mut max)) = (min, max) {
+            if let Some(cur) = temp {
+                min = min.min(cur);
+                max = max.max(cur);
+            }
             ui.add_space(10.0);
             caption(ui, "Today");
             ui.add_space(2.0);
             let avg = stat.avg.as_deref().and_then(number);
             widgets::temperature_range(ui, min, max, avg, temp);
         }
+    }
+
+    if !wide {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if let Some(sun) = sun {
+                let sun_tip = format!(
+                    "Sunrise {} · Sunset {} · Daylight {}",
+                    sun.sunrise(),
+                    sun.sunset(),
+                    sun.daylight()
+                );
+                widgets::sun_horizon(ui, true, 16.0).on_hover_text(&sun_tip);
+                ui.label(RichText::new(sun.sunrise()).size(12.5).color(theme::TEXT))
+                    .on_hover_text(&sun_tip);
+                ui.add_space(6.0);
+                widgets::sun_horizon(ui, false, 16.0).on_hover_text(&sun_tip);
+                ui.label(RichText::new(sun.sunset()).size(12.5).color(theme::TEXT))
+                    .on_hover_text(&sun_tip);
+                ui.add_space(8.0);
+                ui.label(muted("·").size(12.5));
+                ui.add_space(4.0);
+            }
+            let moon_tip = format!(
+                "{} · {}% illuminated · day {:.1} of 29.5",
+                moon.name(),
+                moon.percent(),
+                moon.age_days
+            );
+            widgets::moon_disc(ui, moon.angle_deg as f32, 16.0).on_hover_text(&moon_tip);
+            ui.label(muted(format!("{} · {}%", moon.name(), moon.percent())).size(12.5))
+                .on_hover_text(moon_tip);
+        });
     }
 }
 
@@ -1576,9 +1678,15 @@ fn wind_card(ui: &mut egui::Ui, wind: &station::Wind, is_arso: bool) {
     });
 }
 
-fn pressure_tile(ui: &mut egui::Ui, data: &StationData, is_arso: bool) {
+fn pressure_tile(
+    ui: &mut egui::Ui,
+    data: &StationData,
+    is_arso: bool,
+    arso_history: Option<&history::History>,
+) {
     let detail = data
         .daily_stat("tlak")
+        .or_else(|| arso_history.and_then(|h| h.today_stat("tlak")))
         .and_then(|s| {
             Some(format!(
                 "today {} – {}",
@@ -1603,10 +1711,16 @@ fn pressure_tile(ui: &mut egui::Ui, data: &StationData, is_arso: bool) {
     );
 }
 
-fn humidity_tile(ui: &mut egui::Ui, data: &StationData, is_arso: bool) {
+fn humidity_tile(
+    ui: &mut egui::Ui,
+    data: &StationData,
+    is_arso: bool,
+    arso_history: Option<&history::History>,
+) {
     let value = value_of(data.reading("vlažnost"));
     let detail = data
         .daily_stat("vlaga")
+        .or_else(|| arso_history.and_then(|h| h.today_stat("vlaga")))
         .and_then(|s| {
             Some(format!(
                 "today {} – {}",

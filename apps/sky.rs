@@ -52,11 +52,35 @@ pub struct Sky {
     pub observed: String,
 }
 
+/// Sunrise and sunset times for Ljubljana, in local minutes past midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SunTimes {
+    pub sunrise_min: u32,
+    pub sunset_min: u32,
+}
+
+impl SunTimes {
+    pub fn sunrise(self) -> String {
+        format!("{:02}:{:02}", self.sunrise_min / 60, self.sunrise_min % 60)
+    }
+
+    pub fn sunset(self) -> String {
+        format!("{:02}:{:02}", self.sunset_min / 60, self.sunset_min % 60)
+    }
+
+    pub fn daylight(self) -> String {
+        let mins = self.sunset_min.saturating_sub(self.sunrise_min);
+        format!("{} h {:02} min", mins / 60, mins % 60)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Observation {
     pub sky: Option<Sky>,
     /// Measurements from ARSO Ljubljana Bežigrad, used as fallback when Koseze has no fresh data.
     pub station: Option<StationData>,
+    /// Today's sunrise and sunset for Ljubljana from ARSO.
+    pub sun: Option<SunTimes>,
 }
 
 pub fn fetch() -> Result<Observation, String> {
@@ -77,10 +101,20 @@ pub fn fetch() -> Result<Observation, String> {
 pub fn parse_observation(xml: &str) -> Result<Observation, String> {
     let sky = parse(xml).ok();
     let station = parse_station(xml);
+    let sun = parse_sun(xml);
     if sky.is_none() && station.is_none() {
         return Err("ARSO reported no observation".into());
     }
-    Ok(Observation { sky, station })
+    Ok(Observation { sky, station, sun })
+}
+
+fn parse_sun(xml: &str) -> Option<SunTimes> {
+    let (sunrise_min, _) = element(xml, "sunrise").and_then(time_of_day)?;
+    let (sunset_min, _) = element(xml, "sunset").and_then(time_of_day)?;
+    Some(SunTimes {
+        sunrise_min,
+        sunset_min,
+    })
 }
 
 /// `nn_icon-wwsyn_icon` joins the cloud cover and the weather phenomenon with `_`,
@@ -395,6 +429,12 @@ mod tests {
         assert_eq!(sky.description, "Clear");
         assert_eq!(sky.observed, "7:20");
         assert!(!sky.night);
+
+        let obs = parse_observation(FIXTURE).unwrap();
+        let sun = obs.sun.expect("fixture includes sunrise and sunset");
+        assert_eq!(sun.sunrise(), "06:34");
+        assert_eq!(sun.sunset(), "16:57");
+        assert_eq!(sun.daylight(), "10 h 23 min");
     }
 
     #[test]

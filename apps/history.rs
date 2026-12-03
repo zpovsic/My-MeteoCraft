@@ -31,6 +31,14 @@ pub struct History {
     pub heat_index: Vec<Point>,
     pub pressure: Vec<Point>,
     pub humidity: Vec<Point>,
+    /// Today's min/max/avg (since 00:00 Ljubljana time) when computed from ARSO history.
+    pub today: Vec<station::DailyStat>,
+}
+
+impl History {
+    pub fn today_stat(&self, needle: &str) -> Option<&station::DailyStat> {
+        self.today.iter().find(|s| s.label.contains(needle))
+    }
 }
 
 pub fn fetch() -> Result<History, String> {
@@ -47,6 +55,7 @@ pub fn fetch() -> Result<History, String> {
         heat_index,
         pressure,
         humidity,
+        today: Vec::new(),
     })
 }
 
@@ -130,6 +139,7 @@ pub fn parse_arso_history(html: &str) -> Result<History, String> {
     rows.dedup_by_key(|r| r.sort_minutes);
 
     let latest = rows.last().expect("non-empty").sort_minutes;
+    let latest_day = rows.last().expect("non-empty").local_day;
     let cutoff = latest - WINDOW_MINUTES;
     rows.retain(|r| r.sort_minutes >= cutoff);
 
@@ -140,10 +150,18 @@ pub fn parse_arso_history(html: &str) -> Result<History, String> {
     let mut pressure = Vec::with_capacity(rows.len());
     let mut humidity = Vec::with_capacity(rows.len());
 
+    let mut today_temp = Vec::new();
+    let mut today_pressure = Vec::new();
+    let mut today_humidity = Vec::new();
+
     for row in rows {
         let minutes = ((row.local_day - base_day) * 1440 + row.local_clock) as f64;
+        let is_today = row.local_day == latest_day;
         if let Some(t) = row.temp {
             temperature.push(Point { minutes, value: t });
+            if is_today {
+                today_temp.push(t);
+            }
             if let Some(kmh) = row.wind_kmh {
                 let wc = sky::wind_chill(t, kmh);
                 if t - wc >= 0.3 {
@@ -159,14 +177,31 @@ pub fn parse_arso_history(html: &str) -> Result<History, String> {
         }
         if let Some(p) = row.pressure {
             pressure.push(Point { minutes, value: p });
+            if is_today {
+                today_pressure.push(p);
+            }
         }
         if let Some(rh) = row.humidity {
             humidity.push(Point { minutes, value: rh });
+            if is_today {
+                today_humidity.push(rh);
+            }
         }
     }
 
     if temperature.is_empty() {
         return Err("ARSO history contained no temperature readings".into());
+    }
+
+    let mut today = Vec::new();
+    if let Some(stat) = summarize_today("temperatura", &today_temp, |v| format!("{v:.1} °C")) {
+        today.push(stat);
+    }
+    if let Some(stat) = summarize_today("tlak", &today_pressure, |v| format!("{v:.1} hPa")) {
+        today.push(stat);
+    }
+    if let Some(stat) = summarize_today("vlaga", &today_humidity, |v| format!("{v:.0}%")) {
+        today.push(stat);
     }
 
     Ok(History {
@@ -175,6 +210,26 @@ pub fn parse_arso_history(html: &str) -> Result<History, String> {
         heat_index,
         pressure,
         humidity,
+        today,
+    })
+}
+
+fn summarize_today(
+    label: &str,
+    values: &[f32],
+    fmt: impl Fn(f32) -> String,
+) -> Option<station::DailyStat> {
+    if values.is_empty() {
+        return None;
+    }
+    let min = values.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let avg = values.iter().sum::<f32>() / values.len() as f32;
+    Some(station::DailyStat {
+        label: label.to_owned(),
+        min: Some(fmt(min)),
+        max: Some(fmt(max)),
+        avg: Some(fmt(avg)),
     })
 }
 
@@ -280,6 +335,10 @@ mod tests {
         assert!(history.wind_chill[0].value < -6.0);
         assert_eq!(history.pressure.len(), 3);
         assert_eq!(history.humidity.len(), 3);
+        // Today's stats only include rows from 03.12.2026 (-3.5 and -3.4), not yesterday (-0.2).
+        let today_t = history.today_stat("temperatura").unwrap();
+        assert_eq!(today_t.min.as_deref(), Some("-3.5 °C"));
+        assert_eq!(today_t.max.as_deref(), Some("-3.4 °C"));
     }
 
     #[test]

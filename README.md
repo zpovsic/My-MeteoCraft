@@ -17,8 +17,10 @@ measurements from the HTML and shows them in a native window. It updates itself 
   window of its own (Microsoft Edge in app mode, or a browser tab if Edge is missing);
   the MeteoCraft window hides to the taskbar widget
 - **Now:** the current temperature, colored from icy blue to hot red, a plain-English
-  summary such as "Cool and humid", wind chill, dew point, and a bar showing where the
-  current temperature sits within today's range
+  summary such as "Cool and humid", wind chill, dew point, a bar showing where the
+  current temperature sits within today's minimum, average and maximum (also populated
+  from ARSO history during station fallback), and today's sunrise, sunset and moon phase
+  with illumination
 - **Wind:** speed in km/h and m/s with its Beaufort description, and a compass showing
   where the wind is coming from
 - **Tiles:** air pressure, humidity (with a fill bar), rain and snow depth, each with
@@ -165,6 +167,7 @@ apps/
     digitize.rs  Reads the axes and lines of an RRDtool graph image
   main.rs      App state, background downloads, auto-refresh and the dashboard layout
   map.rs       The map of Koseze, from Google Maps or OpenStreetMap, in a dark style
+  moon.rs      Astronomical moon phase and illumination calculation
   notify.rs    Shows Windows notifications under MeteoCraft's name and icon
   sky.rs       Current sky and fallback station readings from ARSO Ljubljana Bežigrad
   sky/

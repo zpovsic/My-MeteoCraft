@@ -255,6 +255,93 @@ pub fn map_marker(painter: &egui::Painter, at: Pos2) {
     painter.circle_stroke(at, 6.0, Stroke::new(2.0, Color32::WHITE));
 }
 
+/// Draws the current moon phase disc (Northern Hemisphere orientation: waxing lit on the right,
+/// waning lit on the left). `angle_deg` is elongation in `0..360` (`0` = new, `180` = full).
+pub fn moon_disc(ui: &mut Ui, angle_deg: f32, size: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let painter = ui.painter();
+    let c = rect.center();
+    let r = size * 0.5 - 1.0;
+
+    let shadow = Color32::from_rgb(26, 36, 52);
+    let lit = Color32::from_rgb(242, 236, 200);
+    painter.circle_filled(c, r, shadow);
+
+    let angle = angle_deg.rem_euclid(360.0);
+    let cos_phase = angle.to_radians().cos();
+    let sign = if angle < 180.0 { 1.0_f32 } else { -1.0_f32 };
+
+    const STEPS: usize = 24;
+    let mut mesh = Mesh::default();
+    for i in 0..=STEPS {
+        let theta = -std::f32::consts::FRAC_PI_2
+            + std::f32::consts::PI * (i as f32 / STEPS as f32);
+        let y = c.y + r * theta.sin();
+        let half_w = r * theta.cos();
+        let limb = sign * half_w;
+        let term = sign * half_w * cos_phase;
+        let (x_left, x_right) = if limb < term {
+            (limb, term)
+        } else {
+            (term, limb)
+        };
+        mesh.colored_vertex(Pos2::new(c.x + x_left, y), lit);
+        mesh.colored_vertex(Pos2::new(c.x + x_right, y), lit);
+        if i > 0 {
+            let base = (i as u32 - 1) * 2;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+    painter.circle_stroke(c, r, Stroke::new(1.0, theme::CARD_STROKE));
+    response
+}
+
+/// Draws a compact vector sunrise (`rising = true`) or sunset (`rising = false`) icon.
+pub fn sun_horizon(ui: &mut Ui, rising: bool, size: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let painter = ui.painter();
+    let cx = rect.center().x;
+    let horizon_y = rect.top() + size * 0.78;
+    let r = size * 0.28;
+    let color = if rising {
+        Color32::from_rgb(251, 191, 36)
+    } else {
+        Color32::from_rgb(251, 146, 60)
+    };
+
+    // Half sun above the horizon.
+    const STEPS: usize = 16;
+    let mut sun = Vec::with_capacity(STEPS + 2);
+    for i in 0..=STEPS {
+        let a = std::f32::consts::PI * (i as f32 / STEPS as f32);
+        sun.push(Pos2::new(cx - r * a.cos(), horizon_y - r * a.sin()));
+    }
+    painter.add(Shape::convex_polygon(sun, color, Stroke::NONE));
+
+    // Horizon line.
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 1.0, horizon_y),
+            Pos2::new(rect.right() - 1.0, horizon_y),
+        ],
+        Stroke::new(1.3, color.gamma_multiply(0.8)),
+    );
+
+    // Small up/down chevron above the sun.
+    let arrow_y = rect.top() + size * 0.22;
+    let half = size * 0.16;
+    let dy = if rising { half * 0.8 } else { -half * 0.8 };
+    let tip = Pos2::new(cx, arrow_y - dy * 0.5);
+    let left = Pos2::new(cx - half, arrow_y + dy * 0.5);
+    let right = Pos2::new(cx + half, arrow_y + dy * 0.5);
+    painter.line_segment([left, tip], Stroke::new(1.4, color));
+    painter.line_segment([right, tip], Stroke::new(1.4, color));
+
+    response
+}
+
 fn unit(deg: f32) -> Vec2 {
     let rad = deg.to_radians();
     Vec2::new(rad.sin(), -rad.cos())
