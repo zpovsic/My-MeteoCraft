@@ -10,13 +10,20 @@ use crate::history::{History, Point};
 use crate::{theme, widgets};
 
 const CHART_HEIGHT: f32 = 190.0;
+const PREVIEW_HEIGHT: f32 = 165.0;
 /// Room for the value labels on the left and the hour labels below.
 const LEFT_MARGIN: f32 = 46.0;
 const BOTTOM_MARGIN: f32 = 22.0;
 /// Points further apart than this are drawn with a gap between them.
-const GAP_MINUTES: f64 = 10.0;
+const GAP_MINUTES: f64 = 15.0;
 const DAY: f64 = 24.0 * 60.0;
 const PRESSURE_COLOR: Color32 = Color32::from_rgb(192, 132, 252);
+
+#[derive(Clone, Copy)]
+pub enum Preview {
+    Temperature,
+    Pressure,
+}
 
 struct Chart<'a> {
     icon: &'static str,
@@ -43,7 +50,8 @@ pub fn show(ui: &mut Ui, history: &History) {
     let mut hovered = None;
     for chart in charts(history) {
         widgets::card(ui, 0.0, |ui| {
-            if let Some(minutes) = chart.ui(ui, span, shared) {
+            let (minutes, _) = chart.ui(ui, span, shared, CHART_HEIGHT, None, false);
+            if let Some(minutes) = minutes {
                 hovered = Some(minutes);
             }
         });
@@ -58,6 +66,23 @@ pub fn show(ui: &mut Ui, history: &History) {
         });
         ui.ctx().request_repaint();
     }
+}
+
+/// Draws a single compact chart inside a dashboard card; returns `true` when clicked to
+/// open the full 24-hour charts window.
+pub fn preview(ui: &mut Ui, history: &History, which: Preview, badge: Option<&str>) -> bool {
+    let (Some(first), Some(last)) = (history.temperature.first(), history.temperature.last())
+    else {
+        return false;
+    };
+    let span = (first.minutes, last.minutes.max(first.minutes + 1.0));
+    let mut all = charts(history);
+    let chart = match which {
+        Preview::Temperature => all.swap_remove(0),
+        Preview::Pressure => all.swap_remove(1),
+    };
+    let (_, clicked) = chart.ui(ui, span, None, PREVIEW_HEIGHT, badge, true);
+    clicked
 }
 
 fn charts(history: &History) -> Vec<Chart<'_>> {
@@ -113,15 +138,32 @@ impl Chart<'_> {
         format!("{value:.*} {}", self.decimals, self.unit)
     }
 
-    /// Draws the chart; returns the time under the pointer when it is over the plot.
-    fn ui(&self, ui: &mut Ui, span: (f64, f64), shared_hover: Option<f64>) -> Option<f64> {
+    /// Draws the chart; returns `(hovered_minutes, clicked)`.
+    fn ui(
+        &self,
+        ui: &mut Ui,
+        span: (f64, f64),
+        shared_hover: Option<f64>,
+        height: f32,
+        badge: Option<&str>,
+        clickable: bool,
+    ) -> (Option<f64>, bool) {
         let extremes = extremes(self.points);
-        self.header(ui, extremes);
+        self.header(ui, extremes, badge);
 
-        let (rect, response) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), CHART_HEIGHT),
-            Sense::hover(),
-        );
+        let sense = if clickable {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, mut response) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), height), sense);
+        if clickable {
+            response = response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Click to open the last 24 hours as charts");
+        }
+        let clicked = clickable && response.clicked();
         let plot = Rect::from_min_max(
             Pos2::new(rect.left() + LEFT_MARGIN, rect.top() + 6.0),
             Pos2::new(rect.right() - 8.0, rect.bottom() - BOTTOM_MARGIN),
@@ -130,11 +172,11 @@ impl Chart<'_> {
             ui.painter().text(
                 plot.center(),
                 Align2::CENTER_CENTER,
-                "No data in the station's graph",
+                "No data available",
                 FontId::proportional(13.0),
                 theme::MUTED,
             );
-            return None;
+            return (None, clicked);
         };
 
         let all = self
@@ -270,10 +312,10 @@ impl Chart<'_> {
         if let Some(minutes) = pointer.or(shared_hover) {
             self.hover(&painter, plot, minutes, &x_of, &y_of);
         }
-        pointer
+        (pointer, clicked)
     }
 
-    fn header(&self, ui: &mut Ui, extremes: Option<(Point, Point)>) {
+    fn header(&self, ui: &mut Ui, extremes: Option<(Point, Point)>, badge: Option<&str>) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.icon).size(17.0).color(theme::ACCENT));
             ui.label(
@@ -282,6 +324,10 @@ impl Chart<'_> {
                     .strong()
                     .color(theme::TEXT),
             );
+            if let Some(badge) = badge {
+                ui.add_space(4.0);
+                widgets::status_pill(ui, badge, theme::WARM);
+            }
             for (name, color, _) in &self.extras {
                 ui.add_space(6.0);
                 let (swatch, _) = ui.allocate_exact_size(Vec2::new(16.0, 10.0), Sense::hover());

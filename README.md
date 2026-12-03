@@ -49,11 +49,12 @@ measurements from the HTML and shows them in a native window. It updates itself 
 - Automatic refresh every 5 minutes, with a status badge (Live, Updating, ARSO fallback,
   Stale or Offline), a countdown and a manual **Refresh** button. If the Koseze station
   is unreachable or stops updating for more than 20 minutes, MeteoCraft automatically falls
-  back to live measurements from the official ARSO Ljubljana Bežigrad station (~3 km east)
-  and clearly indicates this in the header, banner, Now card, footer and taskbar widget
-  (showing an amber indicator dot beside the temperature). If ARSO is also unavailable,
-  outdated readings are flagged as stale and the taskbar shows amber `--`; station alerts
-  are paused until fresh Koseze measurements arrive
+  back to live measurements and 24-hour charts from the official ARSO Ljubljana Bežigrad
+  station (~3 km east) and clearly indicates this in the header, banner, Now and Wind
+  cards, charts, footer and taskbar widget (showing an amber indicator dot beside the
+  temperature). If ARSO is also unavailable, outdated readings are flagged as stale and
+  the taskbar shows amber `--`; station alerts are paused until fresh Koseze measurements
+  arrive
 - A dark theme, and a layout that reflows from several columns down to one as the
   window gets narrower
 - **Taskbar widget (Windows):** the current weather symbol and, beside it, the current

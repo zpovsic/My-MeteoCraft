@@ -104,6 +104,8 @@ struct MeteoApp {
     charts: Option<ChartsWindow>,
     /// Where the charts window was last, to open it there again.
     charts_placement: Option<Placement>,
+    /// Last 24 hours from ARSO Ljubljana Bežigrad, fetched only while in ARSO fallback mode.
+    arso_history: ArsoHistory,
     /// Clouds and rain around Slovenia, on a card and in a window of their own.
     weather: weather_map::WeatherMap,
     /// Set while the clouds and radar window is open.
@@ -341,7 +343,19 @@ impl ChartsWindow {
         }
     }
 
-    fn ui(&self, ui: &mut egui::Ui, freshness: Option<Freshness>) {
+    fn ui(&self, ui: &mut egui::Ui, source: &ChartsSource<'_>) {
+        let (loading, history, error) = match source {
+            ChartsSource::Koseze(_) => (
+                self.pending.is_some(),
+                self.history.as_ref(),
+                self.error.as_deref(),
+            ),
+            ChartsSource::Arso { history, .. } => (
+                history.pending.is_some(),
+                history.history.as_ref(),
+                history.error.as_deref(),
+            ),
+        };
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Last 24 hours")
@@ -349,45 +363,129 @@ impl ChartsWindow {
                     .strong()
                     .color(theme::TEXT),
             );
-            if self.pending.is_some() {
+            if matches!(source, ChartsSource::Arso { .. }) {
+                ui.add_space(6.0);
+                widgets::status_pill(ui, "ARSO Bežigrad", theme::WARM);
+            }
+            if loading {
                 ui.spinner();
             }
         });
-        let until = self
-            .history
-            .as_ref()
+        let until = history
             .and_then(|h| h.temperature.last())
             .map_or_else(String::new, |p| {
                 format!(" · up to {}", charts::clock(p.minutes))
             });
-        ui.label(muted(format!(
-            "Ljubljana Koseze, read from the station's graphs{until}"
-        )));
-        if let Some(Freshness::Stale(age)) = freshness {
-            ui.label(
-                RichText::new(format!(
-                    "⚠  No fresh data from the station — last measurement was {}.",
-                    time::format_age(age)
-                ))
-                .color(theme::WARM),
-            );
+        match source {
+            ChartsSource::Koseze(freshness) => {
+                ui.label(muted(format!(
+                    "Ljubljana Koseze, read from the station's graphs{until}"
+                )));
+                if let Some(Freshness::Stale(age)) = freshness {
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠  No fresh data from the station — last measurement was {}.",
+                            time::format_age(*age)
+                        ))
+                        .color(theme::WARM),
+                    );
+                }
+            }
+            ChartsSource::Arso { reason, .. } => {
+                ui.label(muted(format!(
+                    "ARSO · Ljubljana Bežigrad, 10-minute observations{until}"
+                )));
+                ui.label(
+                    RichText::new(format!(
+                        "⚠  {reason}. Showing live 24-hour charts from ARSO Ljubljana Bežigrad."
+                    ))
+                    .color(theme::WARM),
+                );
+            }
         }
-        if let Some(err) = &self.error {
+        if let Some(err) = error {
             ui.label(
-                RichText::new(format!("⚠  Could not read the graphs: {err}")).color(theme::BAD),
+                RichText::new(format!("⚠  Could not load the charts: {err}")).color(theme::BAD),
             );
         }
         ui.add_space(10.0);
-        match &self.history {
+        match history {
             Some(history) => {
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .show(ui, |ui| charts::show(ui, history));
             }
-            None if self.pending.is_some() => {
-                ui.label(muted("Reading the station's graphs…"));
+            None if loading => {
+                let message = match source {
+                    ChartsSource::Koseze(_) => "Reading the station's graphs…",
+                    ChartsSource::Arso { .. } => "Loading ARSO Bežigrad 24-hour history…",
+                };
+                ui.label(muted(message));
             }
             None => {}
+        }
+    }
+}
+
+enum ChartsSource<'a> {
+    Koseze(Option<Freshness>),
+    Arso {
+        history: &'a ArsoHistory,
+        reason: String,
+    },
+}
+
+struct ArsoHistory {
+    history: Option<history::History>,
+    error: Option<String>,
+    pending: Option<Receiver<Result<history::History, String>>>,
+    fetched: Option<Instant>,
+}
+
+impl ArsoHistory {
+    fn new() -> Self {
+        Self {
+            history: None,
+            error: None,
+            pending: None,
+            fetched: None,
+        }
+    }
+
+    fn refresh_if_due(&mut self, ctx: &egui::Context) {
+        let due = self
+            .fetched
+            .is_none_or(|at| at.elapsed() >= sky::PICKUP_PERIOD);
+        if self.pending.is_some() || !due {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(history::fetch_arso());
+            ctx.request_repaint();
+        });
+        self.pending = Some(rx);
+        self.fetched = Some(Instant::now());
+    }
+
+    fn poll(&mut self) {
+        let Some(rx) = &self.pending else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("download thread stopped unexpectedly".into()),
+        };
+        self.pending = None;
+        match result {
+            Ok(history) => {
+                self.history = Some(history);
+                self.error = None;
+            }
+            Err(e) => {
+                self.error = Some(e);
+                self.fetched = None;
+            }
         }
     }
 }
@@ -438,6 +536,7 @@ impl MeteoApp {
             charts_placement: saved(CHARTS_PLACEMENT_KEY)
                 .as_deref()
                 .and_then(Placement::parse),
+            arso_history: ArsoHistory::new(),
             weather: weather_map::WeatherMap::new(),
             weather_window: None,
             weather_placement: saved(WEATHER_PLACEMENT_KEY)
@@ -518,6 +617,7 @@ impl MeteoApp {
     /// Manual refresh: also re-fetches ARSO right away instead of waiting for its 10-minute cadence.
     fn force_refresh(&mut self) {
         self.sky_fetched = None;
+        self.arso_history.fetched = None;
         self.refresh();
     }
 
@@ -991,6 +1091,13 @@ impl eframe::App for MeteoApp {
         self.poll_fetch();
         self.poll_sky();
         self.poll_map();
+        if matches!(
+            self.active_data(time::now()),
+            Some(ActiveData::ArsoFallback { .. })
+        ) {
+            self.arso_history.refresh_if_due(ctx);
+        }
+        self.arso_history.poll();
         self.weather.refresh_if_due(ctx);
         self.weather.poll(ctx);
         if let Some(alert) = self.alerts.check_radar(self.weather.nearby_rain()) {
@@ -1114,11 +1221,15 @@ impl eframe::App for MeteoApp {
                                     }
                                     None => return,
                                 };
-                                dashboard(
-                                    ui,
+                                let view = DashboardView {
                                     data,
                                     mode,
-                                    koseze_records,
+                                    koseze_backup: koseze_records,
+                                    arso_history: &self.arso_history,
+                                };
+                                dashboard(
+                                    ui,
+                                    &view,
                                     &self.map,
                                     &mut self.weather,
                                     has_tray,
@@ -1150,13 +1261,22 @@ fn show_window(ctx: &egui::Context) {
 
 impl MeteoApp {
     fn open_charts(&mut self, ctx: &egui::Context) {
+        let is_arso = matches!(
+            self.active_data(time::now()),
+            Some(ActiveData::ArsoFallback { .. })
+        );
+        if is_arso {
+            self.arso_history.refresh_if_due(ctx);
+        }
         match &mut self.charts {
             Some(_) => {
                 ctx.send_viewport_cmd_to(ChartsWindow::viewport_id(), ViewportCommand::Focus)
             }
             None => {
                 let mut charts = ChartsWindow::new(self.charts_placement, ctx);
-                charts.load(ctx);
+                if !is_arso {
+                    charts.load(ctx);
+                }
                 self.charts = Some(charts);
             }
         }
@@ -1164,13 +1284,32 @@ impl MeteoApp {
 
     fn show_charts(&mut self, ctx: &egui::Context) {
         let Some(charts) = &self.charts else { return };
-        let freshness = self.data.as_ref().map(|d| d.freshness(time::now()));
+        let now = time::now();
+        let source = match self.active_data(now) {
+            Some(ActiveData::ArsoFallback { koseze, .. }) => {
+                let reason = match koseze {
+                    Some(k) => match k.freshness(now) {
+                        Freshness::Stale(age) => format!(
+                            "Koseze station data is outdated (last measurement {})",
+                            time::format_age(age)
+                        ),
+                        _ => "Koseze station data age is unknown".to_owned(),
+                    },
+                    None => "Koseze station is unreachable".to_owned(),
+                };
+                ChartsSource::Arso {
+                    history: &self.arso_history,
+                    reason,
+                }
+            }
+            _ => ChartsSource::Koseze(self.data.as_ref().map(|d| d.freshness(now))),
+        };
         let (close, placement) = charts.opening.show(
             ctx,
             ChartsWindow::viewport_id(),
             "MeteoCraft – Last 24 hours",
             Vec2::new(480.0, 400.0),
-            |ui| charts.ui(ui, freshness),
+            |ui| charts.ui(ui, &source),
         );
         if placement.is_some() {
             self.charts_placement = placement;
@@ -1258,15 +1397,22 @@ enum DisplayMode {
     Stale,
 }
 
+struct DashboardView<'a> {
+    data: &'a StationData,
+    mode: DisplayMode,
+    koseze_backup: Option<&'a StationData>,
+    arso_history: &'a ArsoHistory,
+}
+
 fn dashboard(
     ui: &mut egui::Ui,
-    data: &StationData,
-    mode: DisplayMode,
-    koseze_backup: Option<&StationData>,
+    view: &DashboardView<'_>,
     map: &Map,
     weather: &mut weather_map::WeatherMap,
     has_tray: bool,
 ) {
+    let data = view.data;
+    let mode = view.mode;
     let is_arso = mode == DisplayMode::ArsoFallback;
     widgets::card_rows(
         ui,
@@ -1274,7 +1420,7 @@ fn dashboard(
         420.0,
         vec![
             Box::new(move |ui| now_card(ui, data, mode)),
-            Box::new(|ui| wind_card(ui, &data.wind)),
+            Box::new(move |ui| wind_card(ui, &data.wind, is_arso)),
         ],
     );
 
@@ -1296,7 +1442,7 @@ fn dashboard(
             0.0,
             vec![Box::new(|ui| records(ui, data, "All-time records"))],
         );
-    } else if let Some(koseze) = koseze_backup.filter(|k| !k.records.is_empty()) {
+    } else if let Some(koseze) = view.koseze_backup.filter(|k| !k.records.is_empty()) {
         widgets::card_rows(
             ui,
             "records",
@@ -1313,18 +1459,17 @@ fn dashboard(
     ];
     widgets::card_rows(ui, "maps", 300.0, maps);
 
-    if !is_arso || koseze_backup.is_some() {
-        let (temp_title, pressure_title) = if is_arso {
-            (
-                "Temperature and wind chill (Koseze)",
-                "Air pressure (Koseze)",
-            )
-        } else {
-            ("Temperature and wind chill", "Air pressure")
-        };
+    if is_arso {
+        let arso_history = view.arso_history;
         let graphs: Vec<CardFn> = vec![
-            Box::new(move |ui| image_card(ui, "📈", temp_title, "graf.png")),
-            Box::new(move |ui| image_card(ui, "📉", pressure_title, "graf_tlak.png")),
+            Box::new(move |ui| arso_graph_card(ui, arso_history, charts::Preview::Temperature)),
+            Box::new(move |ui| arso_graph_card(ui, arso_history, charts::Preview::Pressure)),
+        ];
+        widgets::card_rows(ui, "graphs", 360.0, graphs);
+    } else {
+        let graphs: Vec<CardFn> = vec![
+            Box::new(|ui| image_card(ui, "📈", "Temperature and wind chill", "graf.png")),
+            Box::new(|ui| image_card(ui, "📉", "Air pressure", "graf_tlak.png")),
         ];
         widgets::card_rows(ui, "graphs", 300.0, graphs);
     }
@@ -1389,8 +1534,16 @@ fn now_card(ui: &mut egui::Ui, data: &StationData, mode: DisplayMode) {
     }
 }
 
-fn wind_card(ui: &mut egui::Ui, wind: &station::Wind) {
-    card_title(ui, "🌬", "Wind");
+fn wind_card(ui: &mut egui::Ui, wind: &station::Wind, is_arso: bool) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("🌬").size(17.0).color(theme::ACCENT));
+        ui.label(RichText::new("Wind").size(16.0).strong().color(theme::TEXT));
+        if is_arso {
+            ui.add_space(6.0);
+            widgets::status_pill(ui, "ARSO Bežigrad", theme::WARM);
+        }
+    });
+    ui.add_space(6.0);
     let compass_point = wind.direction.split_whitespace().next().unwrap_or("—");
     ui.horizontal(|ui| {
         widgets::compass(ui, wind.direction_deg, 168.0);
@@ -1622,6 +1775,36 @@ fn map_card(ui: &mut egui::Ui, map: &Map, has_tray: bool) {
         open_in_window(ui.ctx(), &map::browser_url(), has_tray);
     }
     ui.label(muted(attribution.as_str()).size(11.0));
+}
+
+fn arso_graph_card(ui: &mut egui::Ui, arso_history: &ArsoHistory, which: charts::Preview) {
+    if let Some(history) = &arso_history.history {
+        if charts::preview(ui, history, which, Some("ARSO Bežigrad")) {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(ChartsWindow::request_id(), true));
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+    let (icon, title) = match which {
+        charts::Preview::Temperature => ("🌡", "Temperature"),
+        charts::Preview::Pressure => ("⏲", "Air pressure"),
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon).size(17.0).color(theme::ACCENT));
+        ui.label(RichText::new(title).size(16.0).strong().color(theme::TEXT));
+        ui.add_space(6.0);
+        widgets::status_pill(ui, "ARSO Bežigrad", theme::WARM);
+    });
+    ui.add_space(8.0);
+    if arso_history.pending.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(muted("Loading ARSO Bežigrad 24-hour history…"));
+        });
+    } else if let Some(err) = &arso_history.error {
+        ui.label(muted(err.as_str()));
+    }
 }
 
 fn image_card(ui: &mut egui::Ui, icon: &str, title: &str, path: &str) {

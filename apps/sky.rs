@@ -310,7 +310,7 @@ pub fn parse_station(xml: &str) -> Option<StationData> {
 }
 
 /// Standard wind chill (°C) for temperatures at or below 10 °C and wind above 4.8 km/h.
-fn wind_chill(temp_c: f32, wind_kmh: f32) -> f32 {
+pub(crate) fn wind_chill(temp_c: f32, wind_kmh: f32) -> f32 {
     if temp_c <= 10.0 && wind_kmh > 4.8 {
         let v = wind_kmh.powf(0.16);
         13.12 + 0.6215 * temp_c - 11.37 * v + 0.3965 * temp_c * v
