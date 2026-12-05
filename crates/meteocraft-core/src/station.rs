@@ -312,7 +312,7 @@ fn has_digit(s: &str) -> bool {
 mod tests {
     use super::*;
 
-    const FIXTURE: &str = include_str!("../tests/fixtures/koseze.html");
+    const FIXTURE: &str = include_str!("../../../tests/fixtures/koseze.html");
 
     fn data() -> StationData {
         parse(FIXTURE).expect("fixture parses")

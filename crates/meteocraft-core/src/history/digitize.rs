@@ -439,7 +439,7 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> RgbImage {
-        let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("{}/../../tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         image::open(path).expect("fixture").to_rgb8()
     }
 

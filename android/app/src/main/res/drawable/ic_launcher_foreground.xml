@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Sun glow -->
+    <path
+        android:fillColor="#44FBBF24"
+        android:pathData="M44,44m-18,0a18,18 0,1 1,36 0a18,18 0,1 1,-36 0" />
+    <!-- Sun disc -->
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M44,44m-12,0a12,12 0,1 1,24 0a12,12 0,1 1,-24 0" />
+    <!-- Cloud -->
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M40,68 L70,68 C75.5,68 80,63.5 80,58 C80,53 76.2,48.8 71.3,48.1 C69.7,41.6 63.9,37 57,37 C49.1,37 42.7,43.1 42.1,50.8 C36.9,51.4 33,55.8 33,61 C33,64.9 36.1,68 40,68 Z" />
+    <!-- Accent rain droplet -->
+    <path
+        android:fillColor="#4DA3FF"
+        android:pathData="M54,73 C54,73 50.5,78 50.5,80.5 C50.5,82.4 52.1,84 54,84 C55.9,84 57.5,82.4 57.5,80.5 C57.5,78 54,73 54,73 Z" />
+</vector>

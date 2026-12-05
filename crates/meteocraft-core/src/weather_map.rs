@@ -1,7 +1,6 @@
 //! Downloads the frames: radar tiles from RainViewer, satellite images from EUMETSAT's
 //! map service and the OpenStreetMap map under them, all on the same Web Mercator grid.
 
-use eframe::egui::ColorImage;
 use image::RgbaImage;
 
 use crate::map::{self, BoxError};
@@ -54,11 +53,11 @@ pub const RAIN_RANGE_KM: f32 = 100.0;
 const RAIN_ALPHA: u8 = 128;
 
 pub struct Update {
-    pub map: Option<ColorImage>,
+    pub map: Option<RgbaImage>,
     pub frames: Vec<Frame>,
     /// Only the images that weren't loaded before, with the nearest rain on each, if any.
-    pub radar: Vec<(i64, ColorImage, Option<Nearest>)>,
-    pub clouds: Vec<(i64, ColorImage)>,
+    pub radar: Vec<(i64, RgbaImage, Option<Nearest>)>,
+    pub clouds: Vec<(i64, RgbaImage)>,
     /// What went wrong with the parts that are missing.
     pub problem: Option<String>,
 }
@@ -97,7 +96,7 @@ pub fn fetch(count: usize, have_map: bool, have_radar: &[i64], have_clouds: &[i6
         match map::dark_osm(MAP_ZOOM, (left * 2, top * 2), size) {
             Ok(mut map) => {
                 fade(&mut map);
-                Some(map::color_image(&map))
+                Some(map)
             }
             Err(e) => {
                 note("map", &e);
@@ -145,7 +144,10 @@ pub fn fetch(count: usize, have_map: bool, have_radar: &[i64], have_clouds: &[i6
             continue;
         }
         match download_radar(&host, path) {
-            Ok(image) => radar.push((*time, map::color_image(&image), nearest_rain(&image))),
+            Ok(image) => {
+                let nearest = nearest_rain(&image);
+                radar.push((*time, image, nearest));
+            }
             Err(e) => note("radar", &e),
         }
     }
@@ -271,7 +273,7 @@ pub fn compass_name(bearing: f32) -> &'static str {
     NAMES[((bearing + 22.5).rem_euclid(360.0) / 45.0) as usize % 8]
 }
 
-fn download_clouds(time: i64, latest_ir: Option<i64>) -> Result<ColorImage, BoxError> {
+fn download_clouds(time: i64, latest_ir: Option<i64>) -> Result<RgbaImage, BoxError> {
     let colour = get_map(CLOUD_LAYER, time)?;
     let layer = if is_night_geocolour(&colour) {
         // After sunset GeoColour is NASA's city lights; infrared still shows the clouds.
@@ -284,7 +286,7 @@ fn download_clouds(time: i64, latest_ir: Option<i64>) -> Result<ColorImage, BoxE
         cloud_layer(&colour)
     };
     // Rounds off the stair steps of the satellite's pixels.
-    Ok(map::color_image(&image::imageops::blur(&layer, 1.2)))
+    Ok(image::imageops::blur(&layer, 1.2))
 }
 
 fn get_map(layer: &str, time: i64) -> Result<RgbaImage, BoxError> {

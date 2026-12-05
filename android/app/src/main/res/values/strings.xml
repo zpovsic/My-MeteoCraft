@@ -1,0 +1,16 @@
+<resources>
+    <string name="app_name">MeteoCraft</string>
+    <string name="widget_name">MeteoCraft Weather</string>
+    <string name="widget_description">Live temperature and weather for Ljubljana · Koseze. Tap to open MeteoCraft.</string>
+    <string name="widget_sky_icon_desc">Current weather icon</string>
+    <string name="widget_refresh_desc">Refresh weather</string>
+    <string name="widget_refresh_symbol">↻</string>
+    <string name="widget_preview_temp">18.4 °C</string>
+    <string name="widget_preview_weather">Partly cloudy</string>
+    <string name="widget_preview_meta">Koseze · Live</string>
+    <string name="widget_preview_location">Ljubljana · Koseze</string>
+    <string name="widget_preview_status">Live</string>
+    <string name="widget_preview_updated">14:25</string>
+    <string name="widget_preview_detail">Feels like 17.8 °C</string>
+    <string name="widget_preview_footer">Feels 17.8 °C  ·  Wind 6 km/h  ·  Humidity 58%</string>
+</resources>

@@ -523,7 +523,7 @@ fn capitalize(text: &str) -> String {
 mod tests {
     use super::*;
 
-    const FIXTURE: &str = include_str!("../tests/fixtures/arso-bezigrad.xml");
+    const FIXTURE: &str = include_str!("../../../tests/fixtures/arso-bezigrad.xml");
 
     fn observation(code: &str, valid: &str) -> String {
         format!(

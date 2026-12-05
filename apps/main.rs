@@ -1,18 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod air_quality;
-mod alerts;
 mod app_window;
 mod charts;
-mod history;
-mod map;
-mod moon;
 #[cfg(windows)]
 mod notify;
-mod sky;
-mod station;
 mod theme;
-mod time;
 #[cfg(windows)]
 mod tray;
 mod weather_map;
@@ -23,7 +15,12 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2, ViewportCommand,
+    self, Color32, ColorImage, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+    ViewportCommand,
+};
+use meteocraft_core::{
+    ActiveData, air_quality, alerts, beaufort, conditions, direction_name, english, history, map,
+    moon, number, select_active_data, sky, station, time, value_of,
 };
 
 use sky::Sky;
@@ -133,50 +130,6 @@ struct MeteoApp {
     alerts: alerts::Watch,
     /// Sent when a notification is clicked, from whichever thread Windows reports it on.
     alert_clicks: (Sender<()>, Receiver<()>),
-}
-
-/// Which station's readings are currently shown on the dashboard and tray.
-enum ActiveData<'a> {
-    /// Fresh readings from Ljubljana Koseze.
-    Koseze(&'a StationData),
-    /// Koseze is stale or unreachable; showing live readings from ARSO Ljubljana Bežigrad.
-    ArsoFallback {
-        arso: &'a StationData,
-        /// The last Koseze snapshot, if one was received.
-        koseze: Option<&'a StationData>,
-    },
-    /// Koseze is stale and no fresh ARSO fallback is available either.
-    StaleKoseze(&'a StationData, Freshness),
-}
-
-fn select_active_data<'a>(
-    data: Option<&'a StationData>,
-    arso: Option<&'a StationData>,
-    has_error: bool,
-    now: i64,
-) -> Option<ActiveData<'a>> {
-    let fresh_arso = || {
-        arso.filter(|a| a.freshness_within(now, sky::STALE_AFTER).is_fresh())
-    };
-    if let Some(koseze) = data {
-        let freshness = koseze.freshness(now);
-        if freshness.is_fresh() {
-            return Some(ActiveData::Koseze(koseze));
-        }
-        if let Some(arso) = fresh_arso() {
-            return Some(ActiveData::ArsoFallback {
-                arso,
-                koseze: Some(koseze),
-            });
-        }
-        return Some(ActiveData::StaleKoseze(koseze, freshness));
-    }
-    if has_error
-        && let Some(arso) = fresh_arso()
-    {
-        return Some(ActiveData::ArsoFallback { arso, koseze: None });
-    }
-    None
 }
 
 /// A window's position and inner size, in points.
@@ -799,11 +752,17 @@ impl MeteoApp {
     fn poll_map(&mut self) {
         let Map::Loading(rx) = &self.map else { return };
         self.map = match rx.try_recv() {
-            Ok(Ok(map)) => Map::Ready(
-                self.ctx
-                    .load_texture("koseze-map", map.image, egui::TextureOptions::LINEAR),
-                map.attribution,
-            ),
+            Ok(Ok(map)) => {
+                let image = ColorImage::from_rgba_unmultiplied(
+                    [map.image.width() as usize, map.image.height() as usize],
+                    map.image.as_raw(),
+                );
+                Map::Ready(
+                    self.ctx
+                        .load_texture("koseze-map", image, egui::TextureOptions::LINEAR),
+                    map.attribution,
+                )
+            }
             Ok(Err(e)) => Map::Failed(e),
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
@@ -1926,13 +1885,16 @@ fn pressure_tile(
 fn air_quality_tile(ui: &mut egui::Ui, reading: Option<&air_quality::Reading>) {
     let (label, accent, detail, fraction, tooltip) = match reading {
         Some(r) => match r.index() {
-            Some(idx) => (
-                idx.label(),
-                idx.color(),
-                r.short_detail(),
-                Some(idx.fraction()),
-                r.tooltip(),
-            ),
+            Some(idx) => {
+                let [cr, cg, cb] = idx.rgb();
+                (
+                    idx.label(),
+                    Color32::from_rgb(cr, cg, cb),
+                    r.short_detail(),
+                    Some(idx.fraction()),
+                    r.tooltip(),
+                )
+            }
             None => (
                 "—",
                 theme::MUTED,
@@ -2374,111 +2336,6 @@ fn tray_fallback_summary(
         value_of(arso.reading("temperatura")),
         value_of(arso.reading("vlažnost")),
     )
-}
-
-fn value_of(reading: Option<&station::Reading>) -> &str {
-    reading.map_or("—", |r| r.value.as_str())
-}
-
-/// The leading number of a value such as "8.6 °C" or "86%".
-fn number(value: &str) -> Option<f32> {
-    value
-        .split_whitespace()
-        .next()?
-        .trim_end_matches('%')
-        .parse()
-        .ok()
-}
-
-/// A short plain-English summary, e.g. "Cool and humid".
-fn conditions(data: &StationData) -> String {
-    let temp = number(value_of(data.reading("temperatura")));
-    let feel = match temp {
-        Some(t) if t < 0.0 => "Freezing",
-        Some(t) if t < 8.0 => "Cold",
-        Some(t) if t < 15.0 => "Cool",
-        Some(t) if t < 22.0 => "Mild",
-        Some(t) if t < 28.0 => "Warm",
-        Some(_) => "Hot",
-        None => "No reading",
-    };
-    let raining = number(value_of(
-        data.precipitation("padavine v zadnji uri")
-            .or_else(|| data.precipitation("padavine v 10 min")),
-    ))
-    .is_some_and(|mm| mm > 0.0);
-    let humid = number(value_of(data.reading("vlažnost"))).is_some_and(|h| h >= 85.0);
-    match (raining, humid) {
-        (true, _) => format!("{feel}, rain falling"),
-        (false, true) => format!("{feel} and humid"),
-        (false, false) => feel.to_owned(),
-    }
-}
-
-fn beaufort(kmh: f32) -> &'static str {
-    const SCALE: [(f32, &str); 12] = [
-        (1.0, "calm"),
-        (6.0, "light air"),
-        (12.0, "light breeze"),
-        (20.0, "gentle breeze"),
-        (29.0, "moderate breeze"),
-        (39.0, "fresh breeze"),
-        (50.0, "strong breeze"),
-        (62.0, "near gale"),
-        (75.0, "gale"),
-        (89.0, "strong gale"),
-        (103.0, "storm"),
-        (118.0, "violent storm"),
-    ];
-    SCALE
-        .iter()
-        .find(|(limit, _)| kmh < *limit)
-        .map_or("hurricane", |(_, name)| name)
-}
-
-fn direction_name(point: &str) -> &str {
-    match point {
-        "N" => "north",
-        "NNE" => "north-northeast",
-        "NE" => "northeast",
-        "ENE" => "east-northeast",
-        "E" => "east",
-        "ESE" => "east-southeast",
-        "SE" => "southeast",
-        "SSE" => "south-southeast",
-        "S" => "south",
-        "SSW" => "south-southwest",
-        "SW" => "southwest",
-        "WSW" => "west-southwest",
-        "W" => "west",
-        "WNW" => "west-northwest",
-        "NW" => "northwest",
-        "NNW" => "north-northwest",
-        other => other,
-    }
-}
-
-/// English names for the Slovenian labels used on the station page.
-/// Unknown labels are shown as-is.
-fn english(label: &str) -> &str {
-    match label {
-        "temperatura" => "temperature",
-        "zračni tlak" | "tlak" => "air pressure",
-        "vlažnost zraka" | "vlaga" => "humidity",
-        "rosišče" => "dew point",
-        "občutek mraza" => "wind chill",
-        "toplotni indeks" => "heat index",
-        "hitrost vetra" => "wind speed",
-        "sunek vetra" => "wind gust",
-        "padavine v zadnji uri" => "precipitation, last hour",
-        "padavine zadnjih 24h" => "precipitation, last 24 h",
-        "padavine v 1h" => "precipitation in 1 h",
-        "padavine v 24h" => "precipitation in 24 h",
-        "višina snežne odeje" => "snow depth",
-        "najzgodnejše sneženje in snežna odeja" => "earliest snowfall",
-        "najpoznejše sneženje in snežne odeja" => "latest snowfall",
-        other => other,
-    }
 }
 
 #[cfg(test)]

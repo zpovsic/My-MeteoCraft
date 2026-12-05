@@ -1,6 +1,10 @@
+[workspace]
+members = [".", "crates/meteocraft-core", "crates/meteocraft-android"]
+resolver = "2"
+
 [package]
 name = "meteocraft"
-version = "0.1.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Desktop app showing live weather data from the Ljubljana Koseze weather station"
@@ -15,7 +19,7 @@ path = "apps/main.rs"
 eframe = { version = "0.37.0", features = ["persistence"] }
 egui_extras = { version = "0.37.0", features = ["http", "image"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
-scraper = "0.29.0"
+meteocraft-core = { path = "crates/meteocraft-core" }
 ureq = "3.5.0"
 
 [target."cfg(windows)".dependencies]

@@ -99,24 +99,6 @@ pub fn apply(ctx: &egui::Context) {
 
 /// Maps a temperature in °C to a color running from icy blue to hot red.
 pub fn temperature_color(celsius: f32) -> Color32 {
-    const STOPS: [(f32, Color32); 6] = [
-        (-15.0, Color32::from_rgb(165, 180, 252)),
-        (0.0, Color32::from_rgb(96, 165, 250)),
-        (10.0, Color32::from_rgb(45, 212, 191)),
-        (20.0, Color32::from_rgb(250, 204, 21)),
-        (28.0, Color32::from_rgb(251, 146, 60)),
-        (35.0, Color32::from_rgb(239, 68, 68)),
-    ];
-    let (first, last) = (STOPS[0], STOPS[STOPS.len() - 1]);
-    if celsius <= first.0 {
-        return first.1;
-    }
-    STOPS
-        .windows(2)
-        .find(|w| celsius <= w[1].0)
-        .map(|w| {
-            let t = (celsius - w[0].0) / (w[1].0 - w[0].0);
-            w[0].1.lerp_to_gamma(w[1].1, t)
-        })
-        .unwrap_or(last.1)
+    let [r, g, b] = meteocraft_core::temperature_rgb(celsius);
+    Color32::from_rgb(r, g, b)
 }

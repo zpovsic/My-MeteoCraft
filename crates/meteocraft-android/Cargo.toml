@@ -1,0 +1,19 @@
+[package]
+name = "meteocraft-android"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Android JNI bridge for the MeteoCraft Rust weather engine"
+repository = "https://github.com/zpovsic/My-MeteoCraft"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+jni = "0.21.1"
+meteocraft-core = { path = "../meteocraft-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = "3.5.0"

@@ -1,6 +1,7 @@
 # MeteoCraft
 
-A desktop app, written in Rust, that shows live data from the
+A desktop (Windows/egui) and Android (Kotlin/Jetpack Compose) weather app powered by a
+shared Rust engine, showing live data from the
 [Ljubljana Koseze weather station](https://vreme.zajcek.org/koseze/).
 
 The station's website has no data API, so MeteoCraft downloads the page, extracts the
@@ -153,10 +154,39 @@ come only while MeteoCraft is running, including when only the taskbar widget is
 Which alerts are on, and the position and size of the windows, are saved in
 `%APPDATA%\MeteoCraft\data\app.ron`.
 
+## Android App
+
+The `android/` directory contains a native Kotlin / Jetpack Compose Android app built on
+the exact same Rust engine (`crates/meteocraft-core`) via JNI (`crates/meteocraft-android`).
+
+### Building Android
+
+1. Install the Rust Android targets and `cargo-ndk`:
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk
+```
+
+2. Build the native Rust libraries (`arm64-v8a` and `x86_64`) into `android/app/src/main/jniLibs/`:
+
+```powershell
+.\android\build-rust.ps1
+```
+
+3. Build the Android APK (requires Android SDK 36 and JDK 17–25):
+
+```powershell
+cd android
+.\gradlew.bat assembleDebug
+```
+
+The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`.
+
 ## Testing
 
 ```sh
-cargo test
+cargo test --workspace
 ```
 
 The parser tests run against saved copies of the station page in
@@ -169,33 +199,31 @@ the three graph images.
 ## Project layout
 
 ```text
-apps/
-  alerts.rs    Decides when the weather is worth a notification
-  app_window.rs  Opens a web page in a window of its own
-  charts.rs    The "Last 24 hours" charts
-  history.rs   The last 24 hours of measurements, read from the station's graphs
-  history/
-    digitize.rs  Reads the axes and lines of an RRDtool graph image
-  main.rs      App state, background downloads, auto-refresh and the dashboard layout
-  map.rs       The map of Koseze, from Google Maps or OpenStreetMap, in a dark style
-  moon.rs      Astronomical moon phase and illumination calculation
-  notify.rs    Shows Windows notifications under MeteoCraft's name and icon
-  sky.rs       Current sky and fallback station readings from ARSO Ljubljana Bežigrad
-  sky/
-    icon.rs    Draws the weather symbols, for both the header and the taskbar
-  station.rs   Downloading and parsing the station page
-  theme.rs     Color palette, egui styling and the temperature color scale
-  time.rs      Ljubljana local time (CET/CEST) and elapsed-age formatting
-  tray.rs      The taskbar presence: widget, fallback notification-area icon and menu
-  tray/
-    autostart.rs  The "Start with Windows" entry in the registry's Run key
-    dark_mode.rs  Reads the taskbar theme and applies it to the menus
-    tooltip.rs    The hover tooltip, drawn by the app to match the theme
-    widget.rs     The weather symbol and temperature embedded in the taskbar
-  weather_map.rs  The clouds and radar card and its window with the last hour's loop
-  weather_map/
-    download.rs   Downloads the satellite, radar and map pictures onto one grid
-  widgets.rs   Cards, responsive card rows, status badge, compass and temperature bar
+crates/
+  meteocraft-core/     Shared Rust weather engine (zero UI/OS dependencies)
+    src/
+      air_quality.rs   ARSO hourly air quality (EAQI + PM2.5/PM10/NO2/O3/CO)
+      alerts.rs        Alert rules & state machine (frost, wind, rain, pressure, radar, AQI)
+      history.rs       24-hour history (Koseze RRDtool graphs & ARSO hourly fallback)
+      history/digitize.rs  Reads axes and lines out of RRDtool PNG graphs
+      lib.rs           Shared fallback selection, conditions, Beaufort & English labels
+      map.rs           Dark Koseze map (Google Maps Static API or cached OpenStreetMap)
+      moon.rs          Sunrise/sunset, civil twilight, golden hours, moon phase, zodiac & events
+      sky.rs           ARSO Ljubljana Bežigrad observation, fallback readings & 360° webcams
+      sky/icon.rs      Procedural vector sky icons
+      station.rs       Scraping & parsing vreme.zajcek.org/koseze/
+      time.rs          Ljubljana local time (CET/CEST) and elapsed-age formatting
+      weather_map.rs   EUMETSAT Meteosat clouds + RainViewer radar on one Web Mercator grid
+  meteocraft-android/  JNI cdylib bridge exposing meteocraft-core to Kotlin
+apps/                  Desktop app (eframe / egui + Windows taskbar widget & toasts)
+android/               Android app (Kotlin / Jetpack Compose Material 3)
+  app/src/main/java/com/meteocraft/app/
+    MainActivity.kt    Edge-to-edge dark UI & Android weather alert notifications
+    bridge/MeteoBridge.kt  JNI bindings & kotlinx.serialization DTOs
+    ui/Theme.kt        Shared MeteoCraft dark color palette
+    ui/MeteoViewModel.kt   Auto-refresh, radar loop, webcam auto-pan & alert persistence
+    ui/Components.kt   Compose Canvas wind compass, moon disc, daylight bar & 24h charts
+    ui/DashboardScreen.kt  Dashboard, 24h charts sheet, radar loop sheet & sky cam viewer
 tests/
   fixtures/
     arso-bezigrad.xml  Saved ARSO observation used by the tests

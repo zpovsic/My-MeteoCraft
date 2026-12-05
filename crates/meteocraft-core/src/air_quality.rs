@@ -3,10 +3,6 @@
 
 use std::time::Duration;
 
-use eframe::egui::Color32;
-
-use crate::theme;
-
 /// ARSO updates hourly around :45; checking every 30 minutes catches new readings promptly.
 pub const PICKUP_PERIOD: Duration = Duration::from_secs(30 * 60);
 const URL: &str = "https://www.arso.gov.si/xml/zrak/ones_zrak_urni_podatki_zadnji.xml";
@@ -37,14 +33,14 @@ impl Index {
         }
     }
 
-    pub fn color(self) -> Color32 {
+    pub fn rgb(self) -> [u8; 3] {
         match self {
-            Self::Good => theme::GOOD,
-            Self::Fair => Color32::from_rgb(132, 204, 22),
-            Self::Moderate => theme::WARM,
-            Self::Poor => Color32::from_rgb(249, 115, 22),
-            Self::VeryPoor => theme::BAD,
-            Self::ExtremelyPoor => Color32::from_rgb(192, 132, 252),
+            Self::Good => [52, 211, 153],
+            Self::Fair => [132, 204, 22],
+            Self::Moderate => [251, 146, 60],
+            Self::Poor => [249, 115, 22],
+            Self::VeryPoor => [248, 113, 113],
+            Self::ExtremelyPoor => [192, 132, 252],
         }
     }
 

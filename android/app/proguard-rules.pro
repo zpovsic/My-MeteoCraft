@@ -1,0 +1,2 @@
+-keep class com.meteocraft.app.bridge.MeteoBridge { *; }
+-keep class com.meteocraft.app.bridge.** { *; }

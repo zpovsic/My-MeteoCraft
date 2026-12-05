@@ -1,19 +1,23 @@
 //! Clouds seen by Meteosat and rain seen by weather radars around Slovenia over the last
 //! hour: the newest picture on a card, and the hour as a loop in a window of its own.
 
-mod download;
-
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Color32, Pos2, Rect, RichText, Sense, TextureFilter, TextureHandle, TextureOptions, Vec2,
+    self, Color32, ColorImage, Pos2, Rect, RichText, Sense, TextureFilter, TextureHandle,
+    TextureOptions, Vec2,
 };
+use image::RgbaImage;
+use meteocraft_core::weather_map::{self as download, Frame, Nearest, Update};
 
 use crate::theme;
 use crate::widgets::{card_title, map_marker, muted};
-use download::{Frame, Nearest, Update};
+
+fn rgba_to_color_image(img: &RgbaImage) -> ColorImage {
+    ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
+}
 
 /// Both sources publish a picture every 10 minutes.
 const PERIOD: Duration = Duration::from_secs(600);
@@ -142,15 +146,15 @@ impl WeatherMap {
         self.pending = None;
         self.problem = update.problem;
         if let Some(map) = update.map {
-            self.map = Some(ctx.load_texture("weather-map", map, SMOOTH));
+            self.map = Some(ctx.load_texture("weather-map", rgba_to_color_image(&map), SMOOTH));
         }
         for (time, image, nearest) in update.radar {
-            let texture = ctx.load_texture(format!("radar-{time}"), image, SMOOTH);
+            let texture = ctx.load_texture(format!("radar-{time}"), rgba_to_color_image(&image), SMOOTH);
             self.radar.insert(time, texture);
             self.rain.insert(time, nearest);
         }
         for (time, image) in update.clouds {
-            let texture = ctx.load_texture(format!("clouds-{time}"), image, SMOOTH);
+            let texture = ctx.load_texture(format!("clouds-{time}"), rgba_to_color_image(&image), SMOOTH);
             self.clouds.insert(time, texture);
         }
         // Without a new list of pictures, keep showing the last one.

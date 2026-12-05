@@ -3,10 +3,18 @@
 
 use std::error::Error;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use eframe::egui::ColorImage;
 use image::RgbaImage;
+
+static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Overrides the directory used for OpenStreetMap tile caching (needed on Android where
+/// `std::env::temp_dir()` is not writable by unprivileged apps).
+pub fn set_cache_dir(dir: PathBuf) {
+    let _ = CACHE_DIR.set(dir);
+}
 
 /// The environment variable holding a Google Maps Platform API key.
 pub const GOOGLE_KEY_VARIABLE: &str = "METEOCRAFT_GOOGLE_MAPS_KEY";
@@ -45,7 +53,7 @@ pub const USER_AGENT: &str = concat!(
 pub type BoxError = Box<dyn Error + Send + Sync>;
 
 pub struct Map {
-    pub image: ColorImage,
+    pub image: RgbaImage,
     /// Credit for the map data, plus why Google's map isn't shown if a key was set.
     pub attribution: String,
 }
@@ -63,9 +71,9 @@ pub fn load() -> Result<Map, String> {
     let mut attribution = OSM_ATTRIBUTION.to_owned();
     if !key.trim().is_empty() {
         match download_google(key.trim()) {
-            Ok(map) => {
+            Ok(image) => {
                 return Ok(Map {
-                    image: color_image(&map),
+                    image,
                     attribution: "Map data © Google".into(),
                 });
             }
@@ -78,13 +86,9 @@ pub fn load() -> Result<Map, String> {
         (y - f64::from(SIZE[1]) / 2.0).round() as i64,
     );
     Ok(Map {
-        image: color_image(&dark_osm(ZOOM, origin, SIZE)?),
+        image: dark_osm(ZOOM, origin, SIZE)?,
         attribution,
     })
-}
-
-pub fn color_image(map: &RgbaImage) -> ColorImage {
-    ColorImage::from_rgba_unmultiplied([map.width() as usize, map.height() as usize], map.as_raw())
 }
 
 /// Google's terms don't allow storing its map images, so this downloads on every start.
@@ -143,7 +147,11 @@ pub fn dark_osm(zoom: u32, origin: (i64, i64), size: [u32; 2]) -> Result<RgbaIma
 }
 
 fn cache_path(zoom: u32, (left, top): (i64, i64), [width, height]: [u32; 2]) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    let base = CACHE_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(format!(
         "meteocraft-map-osm-{zoom}-{left}-{top}-{width}x{height}.png"
     ))
 }
